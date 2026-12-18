@@ -1,0 +1,2767 @@
+<!DOCTYPE html>
+<html lang="ka"><head>
+<script data-gemini-client-app-runtime="true" data-bard-client-injected="true">(function() {
+  // Rate limit: cap messages per 1000ms window to avoid freezing parent window on infinite log loops
+  var MAX_MESSAGES_PER_SEC = 100;
+  var windowStart = Date.now();
+  var sentCount = 0;
+  function postToParent(msg) {
+    var now = Date.now();
+    if (now - windowStart >= 1000) {
+      windowStart = now;
+      sentCount = 0;
+    }
+    if (sentCount >= MAX_MESSAGES_PER_SEC) {
+      return;
+    }
+    sentCount++;
+    window.parent.postMessage(msg, '*');
+  }
+
+  // 1. Console & Error Interception
+  var originalConsoleLog = console.log;
+  var originalConsoleWarn = console.warn;
+  var originalConsoleError = console.error;
+
+  function stringifyArg(arg) {
+    if (arg instanceof Error) {
+      return arg.message || String(arg);
+    }
+    if (typeof arg === 'object' && arg !== null) {
+      try {
+        return JSON.stringify(arg);
+      } catch (e) {
+        return '[Circular Object]';
+      }
+    }
+    return String(arg);
+  }
+
+  function stringifyArgs(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      parts.push(stringifyArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function getErrorDetails(err) {
+    if (err instanceof Error) {
+      return {
+        message: err.message || String(err),
+        name: err.name || 'Error',
+        stack: err.stack || null
+      };
+    }
+    try {
+      return {
+        message: typeof err === 'string' ? err : JSON.stringify(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    } catch (e) {
+      return {
+        message: String(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    }
+  }
+
+  console.log = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'log',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleLog) {
+      originalConsoleLog.apply(console, args);
+    }
+  };
+
+  console.warn = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'warn',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleWarn) {
+      originalConsoleWarn.apply(console, args);
+    }
+  };
+
+  console.error = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var errArg = null;
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] instanceof Error || (args[i] && typeof args[i] === 'object' && 'stack' in args[i])) {
+        errArg = args[i];
+        break;
+      }
+    }
+    var first = args[0];
+    var details = getErrorDetails(errArg || first);
+    var name = first instanceof Error ? getErrorDetails(first).name : 'ConsoleLoggedError';
+    var message = args.length > 1 ? stringifyArgs(args) : details.message;
+    postToParent({
+      type: 'error',
+      source: 'CONSOLE_ERROR',
+      message: message,
+      name: name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+    if (originalConsoleError) {
+      originalConsoleError.apply(console, args);
+    }
+  };
+
+  window.addEventListener('error', function(event) {
+    var details = event.error ? getErrorDetails(event.error) : {
+      message: event.message || 'Script error',
+      name: 'GlobalError',
+      stack: null
+    };
+    postToParent({
+      type: 'error',
+      source: 'global',
+      message: details.message,
+      name: details.name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  window.addEventListener('unhandledrejection', function(event) {
+    var details = getErrorDetails(event.reason);
+    postToParent({
+      type: 'error',
+      source: 'unhandledrejection',
+      message: details.message || 'Unhandled Promise Rejection',
+      name: details.name || 'UnhandledRejection',
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  // 2. Prevent Scroll Chaining
+(function() {
+  if (window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__) {
+    return;
+  }
+  window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__ = true;
+
+  var SCROLL_KEYS = {
+    'ArrowUp': 1, 'ArrowDown': 1, 'ArrowLeft': 1, 'ArrowRight': 1,
+    ' ': 1, 'Spacebar': 1, 'PageUp': 1, 'PageDown': 1, 'Home': 1, 'End': 1
+  };
+  var HORIZONTAL_KEYS = { 'ArrowLeft': 1, 'ArrowRight': 1 };
+  var SPACE_KEYS = { ' ': 1, 'Spacebar': 1 };
+  var INTERACTIVE_SPACE_SELECTOR =
+    "button, a, summary, [role='button'], [role='checkbox'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='radio'], [role='slider']";
+
+  function isTextEntryTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    return tagName === 'INPUT' || tagName === 'TEXTAREA' ||
+      tagName === 'SELECT' || target.isContentEditable === true;
+  }
+
+  function isInteractiveSpaceTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    if (tagName === 'BUTTON' || tagName === 'A' || tagName === 'SUMMARY') {
+      return true;
+    }
+    return typeof target.closest === 'function' && Boolean(target.closest(INTERACTIVE_SPACE_SELECTOR));
+  }
+
+  function canScroll(node, horizontal) {
+    var overflows = horizontal ? node.scrollWidth > node.clientWidth
+                               : node.scrollHeight > node.clientHeight;
+    if (!overflows) return false;
+    var style = window.getComputedStyle(node);
+    var overflow = horizontal ? style.overflowX : style.overflowY;
+    return overflow === 'auto' || overflow === 'scroll';
+  }
+
+  function hasScrollableAncestor(target, horizontal) {
+    var node = target;
+    while (node && node !== document.documentElement) {
+      if (canScroll(node, horizontal)) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function rootCanScroll(horizontal) {
+    var scroller = document.scrollingElement || document.documentElement;
+    if (!scroller) return false;
+    return horizontal ? scroller.scrollWidth > window.innerWidth + 1
+                      : scroller.scrollHeight > window.innerHeight + 1;
+  }
+
+  window.addEventListener('keydown', function(event) {
+    if (!SCROLL_KEYS[event.key]) return;
+    if (event.defaultPrevented) return;
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (isTextEntryTarget(event.target)) return;
+    if (SPACE_KEYS[event.key] && isInteractiveSpaceTarget(event.target)) return;
+
+    var horizontal = !!HORIZONTAL_KEYS[event.key];
+    if (rootCanScroll(horizontal)) return;
+    if (hasScrollableAncestor(event.target, horizontal)) return;
+
+    event.preventDefault();
+  }, { passive: false });
+})();
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+  var PROTOCOL_RELATIVE_RE = /^\/\/[^/\s\\]/;
+
+  function postBlocked(href) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'blockedRelativeNavigation',
+          href: typeof href === 'string' ? href.slice(0, 200) : ''
+        },
+        '*'
+      );
+    }
+  }
+
+  function parseHttpUrl(raw) {
+    try {
+      var parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  // SafeContentFrame runs on protocol 'blob:' with origin 'https://<hash>.scf.usercontent.goog'
+  // (or on 'https:' under unsafeDocumentWrite), so compare origin regardless of loc.protocol.
+  function isSameSandboxOriginHttpUrl(parsed) {
+    var loc = window.location;
+    return Boolean(loc && loc.origin && loc.origin !== 'null' && parsed.origin === loc.origin);
+  }
+
+  function isSameDocumentHashUrl(parsed) {
+    var loc = window.location;
+    if (!loc || !parsed.hash) {
+      return false;
+    }
+    return (
+      parsed.protocol === loc.protocol &&
+      parsed.origin === loc.origin &&
+      parsed.pathname === loc.pathname &&
+      parsed.search === loc.search
+    );
+  }
+
+  // Action-less forms and href="" resolve to the current blob: URL (plus a query string for GET),
+  // which cannot be re-fetched and lands on an error page instead of reloading the preview.
+  function isCurrentBlobDocumentUrl(parsed) {
+    var loc = window.location;
+    if (!loc || loc.protocol !== 'blob:' || parsed.protocol !== 'blob:') {
+      return false;
+    }
+    var currentHref = typeof loc.href === 'string' ? loc.href : '';
+    return parsed.href.split(/[?#]/)[0] === currentHref.split(/[?#]/)[0];
+  }
+
+  function getExternalBaseUrl() {
+    var baseEl = document.querySelector('base[href]');
+    if (!baseEl) {
+      return null;
+    }
+    var rawBase = (baseEl.getAttribute('href') || '').trim();
+    if (!rawBase) {
+      return null;
+    }
+    var candidate = PROTOCOL_RELATIVE_RE.test(rawBase) ? 'https:' + rawBase : rawBase;
+    var parsed = parseHttpUrl(candidate);
+    if (!parsed || isSameSandboxOriginHttpUrl(parsed)) {
+      return null;
+    }
+    return parsed;
+  }
+
+  function getTargetElement(target) {
+    if (!target) {
+      return null;
+    }
+    return target.nodeType === 1 ? target : target.parentElement || null;
+  }
+
+  function isPrimaryUnmodifiedClick(event) {
+    return (
+      (typeof event.button !== 'number' || event.button === 0) &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    );
+  }
+
+  function openExternalUrl(url) {
+    if (typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  function handleExternalOrSameOriginHttp(event, rawHref, parsed, targetAttr, forceOpenInNewTab) {
+    if (isSameDocumentHashUrl(parsed)) {
+      return;
+    }
+    if (isSameSandboxOriginHttpUrl(parsed)) {
+      event.preventDefault();
+      postBlocked(rawHref);
+      return;
+    }
+    if ((forceOpenInNewTab || targetAttr !== '_blank') && isPrimaryUnmodifiedClick(event)) {
+      event.preventDefault();
+      openExternalUrl(parsed.href);
+    }
+  }
+
+  // Bubble phase on window so guest SPA routers and document click listeners that call
+  // event.preventDefault() run before this fallback intercepts the navigation.
+  window.addEventListener('click', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element || typeof element.closest !== 'function') {
+      return;
+    }
+    var anchor = element.closest('a[href], area[href]');
+    if (!anchor || anchor.hasAttribute('download')) {
+      return;
+    }
+    var rawHref = (anchor.getAttribute('href') || '').trim();
+    // Empty href="" is a cross-document navigation to the current document (or <base href>), so it
+    // falls through to the external-base / blocked handling below instead of returning early.
+    if (rawHref.charAt(0) === '#') {
+      return;
+    }
+    var targetAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
+    var isBlob = Boolean(window.location && window.location.protocol === 'blob:');
+
+    if (PROTOCOL_RELATIVE_RE.test(rawHref)) {
+      var protoUrl = parseHttpUrl('https:' + rawHref);
+      if (protoUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, protoUrl, targetAttr, isBlob);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawHref)) {
+      var scheme = rawHref.slice(0, rawHref.indexOf(':') + 1).toLowerCase();
+      if (scheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawHref);
+        return;
+      }
+      if (scheme !== 'http:' && scheme !== 'https:') {
+        return;
+      }
+      var httpUrl = parseHttpUrl(rawHref);
+      if (httpUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, httpUrl, targetAttr, false);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedExternal = new URL(rawHref, externalBase.href);
+        if (resolvedExternal.protocol === 'http:' || resolvedExternal.protocol === 'https:') {
+          if (targetAttr !== '_blank' && isPrimaryUnmodifiedClick(event)) {
+            event.preventDefault();
+            openExternalUrl(resolvedExternal.href);
+          }
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawHref);
+  });
+
+  // Bubble-phase submit fallback so relative/same-origin/actionless <form> submissions are blocked
+  // on browsers without Navigation API and on target="_blank" forms while preserving SPA onSubmit
+  // handlers that call event.preventDefault() and in-document method="dialog" forms.
+  window.addEventListener('submit', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element) {
+      return;
+    }
+    var form =
+      element.tagName && element.tagName.toUpperCase() === 'FORM'
+        ? element
+        : typeof element.closest === 'function'
+          ? element.closest('form')
+          : null;
+    if (!form || typeof form.getAttribute !== 'function') {
+      return;
+    }
+    var submitter = event.submitter;
+    var hasSubmitterMethod = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formmethod')
+    );
+    var method = (
+      (hasSubmitterMethod ? submitter.getAttribute('formmethod') : form.getAttribute('method')) || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (method === 'dialog') {
+      return;
+    }
+    var hasSubmitterAction = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formaction')
+    );
+    var rawAction = (
+      (hasSubmitterAction ? submitter.getAttribute('formaction') : form.getAttribute('action')) || ''
+    ).trim();
+
+    if (PROTOCOL_RELATIVE_RE.test(rawAction)) {
+      var protoActionUrl = parseHttpUrl('https:' + rawAction);
+      if (protoActionUrl && isSameSandboxOriginHttpUrl(protoActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawAction)) {
+      var actionScheme = rawAction.slice(0, rawAction.indexOf(':') + 1).toLowerCase();
+      if (actionScheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawAction);
+        return;
+      }
+      if (actionScheme !== 'http:' && actionScheme !== 'https:') {
+        return;
+      }
+      var httpActionUrl = parseHttpUrl(rawAction);
+      if (httpActionUrl && isSameSandboxOriginHttpUrl(httpActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedAction = new URL(rawAction, externalBase.href);
+        if (
+          (resolvedAction.protocol === 'http:' || resolvedAction.protocol === 'https:') &&
+          !isSameSandboxOriginHttpUrl(resolvedAction)
+        ) {
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawAction);
+  });
+
+  // Defense-in-depth for cross-document relative navigations that bypass click/submit (for example
+  // programmatic form.submit() or clicks whose propagation was stopped without preventDefault).
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function(event) {
+      if (
+        event.defaultPrevented ||
+        !event.cancelable ||
+        event.hashChange ||
+        event.downloadRequest ||
+        event.navigationType === 'reload'
+      ) {
+        return;
+      }
+      var dest = event.destination;
+      if (!dest || dest.sameDocument) {
+        return;
+      }
+      var destUrl = typeof dest.url === 'string' ? dest.url.trim() : '';
+      var isBlockedDest = false;
+      if (!destUrl || destUrl === 'about:blank' || destUrl === 'about:blank#blocked') {
+        isBlockedDest = true;
+      } else {
+        try {
+          var parsedDest = new URL(destUrl);
+          if (
+            parsedDest.protocol === 'file:' ||
+            ((parsedDest.protocol === 'http:' || parsedDest.protocol === 'https:') &&
+              isSameSandboxOriginHttpUrl(parsedDest)) ||
+            isCurrentBlobDocumentUrl(parsedDest)
+          ) {
+            isBlockedDest = true;
+          }
+        } catch (err) {
+          isBlockedDest = true;
+        }
+      }
+      if (!isBlockedDest) {
+        return;
+      }
+      event.preventDefault();
+      var sourceEl = event.sourceElement;
+      var reportedHref = '';
+      if (sourceEl && typeof sourceEl.getAttribute === 'function') {
+        reportedHref = (
+          sourceEl.getAttribute('formaction') ||
+          sourceEl.getAttribute('href') ||
+          sourceEl.getAttribute('action') ||
+          ''
+        ).trim();
+        if (!reportedHref && sourceEl.form && typeof sourceEl.form.getAttribute === 'function') {
+          reportedHref = (sourceEl.form.getAttribute('action') || '').trim();
+        }
+      }
+      if (
+        !reportedHref &&
+        destUrl &&
+        destUrl.charAt(0) !== ':' &&
+        destUrl.indexOf('blob:') !== 0 &&
+        destUrl !== 'about:blank' &&
+        destUrl !== 'about:blank#blocked'
+      ) {
+        reportedHref = destUrl;
+      }
+      postBlocked(reportedHref);
+    });
+  }
+})();</script>
+<script data-bard-client-injected="true" data-gemini-inline-edit="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  document.addEventListener('input', function(event) {
+    var target = event.target;
+    if (
+      target &&
+      (target.isContentEditable === true ||
+        (typeof target.hasAttribute === 'function' && target.hasAttribute('contenteditable')))
+    ) {
+      if (!document.documentElement) {
+        return;
+      }
+      var clonedDoc = document.cloneNode(true);
+      var injectedScripts = clonedDoc.querySelectorAll('[data-bard-client-injected="true"]');
+      for (var i = 0; i < injectedScripts.length; i++) {
+        if (injectedScripts[i].parentNode) {
+          injectedScripts[i].parentNode.removeChild(injectedScripts[i]);
+        }
+      }
+      window.parent.postMessage(
+        {
+          type: 'inlineEdit',
+          html: '<!DOCTYPE html>\n' + clonedDoc.documentElement.outerHTML
+        },
+        '*'
+      );
+    }
+  });
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var OVERLAY_SELECTOR =
+    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="combobox"][aria-expanded="true"]';
+
+  function isVisibleOverlay(element) {
+    if (element.closest('[hidden], [aria-hidden="true"], [inert]')) {
+      return false;
+    }
+    if (window.getComputedStyle(element).visibility === 'hidden') {
+      return false;
+    }
+    for (var cur = element; cur; cur = cur.parentElement) {
+      if (window.getComputedStyle(cur).display === 'none') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function hasOpenOverlay() {
+    var candidates = document.querySelectorAll(OVERLAY_SELECTOR);
+    for (var i = 0; i < candidates.length; i++) {
+      if (isVisibleOverlay(candidates[i])) {
+        return true;
+      }
+    }
+    try {
+      if (document.querySelector('[popover]:popover-open')) {
+        return true;
+      }
+    } catch (err) {}
+    return false;
+  }
+
+  function isNonEmptySearchInput(target) {
+    return Boolean(target) &&
+      target.tagName === 'INPUT' &&
+      typeof target.type === 'string' &&
+      target.type.toLowerCase() === 'search' &&
+      typeof target.value === 'string' &&
+      target.value.length > 0;
+  }
+
+  function hasTextSelection() {
+    var selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    return Boolean(selection) && !selection.isCollapsed && String(selection.toString()).trim().length > 0;
+  }
+
+  function isPlainEscape(event) {
+    return event.key === 'Escape' &&
+      !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      !event.isComposing && !event.repeat && event.keyCode !== 229;
+  }
+
+  var blockedOnCapture = false;
+  window.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') {
+      blockedOnCapture =
+        hasOpenOverlay() || isNonEmptySearchInput(event.target) || hasTextSelection();
+    }
+  }, { capture: true });
+
+  window.addEventListener('keydown', function(event) {
+    if (!isPlainEscape(event) || event.defaultPrevented || blockedOnCapture) {
+      return;
+    }
+    setTimeout(function() {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'escapeKey' }, '*');
+      }
+    }, 0);
+  });
+})();</script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ქართული ასოების ინტერაქციული სავარჯიშო</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800&amp;family=Noto+Sans+Georgian:wght@500;600;700;800&amp;display=swap" rel="stylesheet">
+  <style>
+    body {
+      font-family: 'Noto Sans Georgian', 'Inter', sans-serif;
+      background: linear-gradient(160deg, #eff6ff 0%, #f8fafc 45%, #fefce8 100%);
+      background-attachment: fixed;
+      min-height: 100vh;
+      color: #1e293b;
+      overflow-x: hidden;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .card-surface {
+      background: rgba(255, 255, 255, 0.94);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(226, 232, 240, 0.9);
+      box-shadow: 0 8px 24px -12px rgba(15, 23, 42, 0.12);
+    }
+
+    .tactile-btn {
+      transition: transform 0.14s ease, box-shadow 0.14s ease, background-color 0.2s ease, border-color 0.2s ease;
+      touch-action: manipulation;
+    }
+    .tactile-btn:hover:not(:disabled) {
+      transform: translateY(-1px);
+      box-shadow: 0 4px 12px -4px rgba(15, 23, 42, 0.15);
+    }
+    .tactile-btn:active:not(:disabled) {
+      transform: translateY(1px) scale(0.97);
+    }
+
+    .tactile-btn {
+      transition: transform 0.14s ease, box-shadow 0.14s ease, background-color 0.2s ease, border-color 0.2s ease;
+    }
+    .tactile-btn:hover:not(:disabled) {
+      transform: translateY(-1px);
+    }
+    .tactile-btn:active:not(:disabled) {
+      transform: translateY(1px) scale(0.98);
+    }
+
+    @keyframes popIn {
+      0% { transform: scale(0.94); opacity: 0.4; }
+      70% { transform: scale(1.03); opacity: 1; }
+      100% { transform: scale(1); opacity: 1; }
+    }
+    .animate-pop {
+      animation: popIn 0.24s ease-out forwards;
+    }
+
+    @keyframes gentleShake {
+      0%, 100% { transform: translateX(0); }
+      25% { transform: translateX(-5px); }
+      75% { transform: translateX(5px); }
+    }
+    .shake {
+      animation: gentleShake 0.28s ease-in-out;
+    }
+
+    /* მკაფიო უკუკავშირის ბანერები და უჯრების მდგომარეობა */
+    .tile-correct {
+      background-color: #dcfce7 !important;
+      border-color: #16a34a !important;
+      color: #14532d !important;
+    }
+    .tile-wrong {
+      background-color: #fee2e2 !important;
+      border-color: #dc2626 !important;
+      color: #7f1d1d !important;
+      animation: gentleShake 0.32s ease-in-out;
+    }
+    .feedback-banner-correct {
+      background-color: #dcfce7;
+      border: 2px solid #16a34a;
+      color: #14532d;
+    }
+    .feedback-banner-wrong {
+      background-color: #fee2e2;
+      border: 2px solid #dc2626;
+      color: #7f1d1d;
+      animation: gentleShake 0.32s ease-in-out;
+    }
+    .feedback-banner-warning {
+      background-color: #fef3c7;
+      border: 2px solid #f59e0b;
+      color: #78350f;
+    }
+    .feedback-banner-neutral {
+      background-color: #f8fafc;
+      border: 2px solid #e2e8f0;
+      color: #334155;
+    }
+    .confetti-piece {
+      position: absolute;
+      top: 0;
+      width: 10px;
+      height: 16px;
+      border-radius: 3px;
+      animation: confettiFall linear infinite;
+      pointer-events: none;
+    }
+
+    @keyframes miniBurst {
+      0% { transform: translate(0, 0) scale(1); opacity: 1; }
+      100% { transform: translate(var(--tx), var(--ty)) scale(0.45) rotate(240deg); opacity: 0; }
+    }
+    .mini-confetti {
+      position: fixed;
+      font-size: 22px;
+      pointer-events: none;
+      z-index: 60;
+      animation: miniBurst 0.9s ease-out forwards;
+    }
+
+    .nice-scroll::-webkit-scrollbar { width: 6px; }
+    .nice-scroll::-webkit-scrollbar-track { background: #f1f5f9; border-radius: 999px; }
+    .nice-scroll::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 999px; }
+  </style>
+<style>*, ::before, ::after{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }/* ! tailwindcss v3.4.17 | MIT License | https://tailwindcss.com */*,::after,::before{box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb}::after,::before{--tw-content:''}:host,html{line-height:1.5;-webkit-text-size-adjust:100%;-moz-tab-size:4;tab-size:4;font-family:ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";font-feature-settings:normal;font-variation-settings:normal;-webkit-tap-highlight-color:transparent}body{margin:0;line-height:inherit}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,pre,samp{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;font-feature-settings:normal;font-variation-settings:normal;font-size:1em}small{font-size:80%}sub,sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}button,input,optgroup,select,textarea{font-family:inherit;font-feature-settings:inherit;font-variation-settings:inherit;font-size:100%;font-weight:inherit;line-height:inherit;letter-spacing:inherit;color:inherit;margin:0;padding:0}button,select{text-transform:none}button,input:where([type=button]),input:where([type=reset]),input:where([type=submit]){-webkit-appearance:button;background-color:transparent;background-image:none}:-moz-focusring{outline:auto}:-moz-ui-invalid{box-shadow:none}progress{vertical-align:baseline}::-webkit-inner-spin-button,::-webkit-outer-spin-button{height:auto}[type=search]{-webkit-appearance:textfield;outline-offset:-2px}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-file-upload-button{-webkit-appearance:button;font:inherit}summary{display:list-item}blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0}fieldset{margin:0;padding:0}legend{padding:0}menu,ol,ul{list-style:none;margin:0;padding:0}dialog{padding:0}textarea{resize:vertical}input::placeholder,textarea::placeholder{opacity:1;color:#9ca3af}[role=button],button{cursor:pointer}:disabled{cursor:default}audio,canvas,embed,iframe,img,object,svg,video{display:block;vertical-align:middle}img,video{max-width:100%;height:auto}[hidden]:where(:not([hidden=until-found])){display:none}.pointer-events-none{pointer-events:none}.fixed{position:fixed}.absolute{position:absolute}.relative{position:relative}.inset-0{inset:0px}.left-1\/2{left:50%}.top-5{top:1.25rem}.z-10{z-index:10}.z-20{z-index:20}.z-50{z-index:50}.order-1{order:1}.order-2{order:2}.col-span-2{grid-column:span 2 / span 2}.mx-auto{margin-left:auto;margin-right:auto}.mb-1{margin-bottom:0.25rem}.mb-2{margin-bottom:0.5rem}.mb-3{margin-bottom:0.75rem}.mb-4{margin-bottom:1rem}.mt-0\.5{margin-top:0.125rem}.mt-1\.5{margin-top:0.375rem}.mt-2\.5{margin-top:0.625rem}.mt-3{margin-top:0.75rem}.mt-5{margin-top:1.25rem}.mb-1\.5{margin-bottom:0.375rem}.mb-5{margin-bottom:1.25rem}.mt-3\.5{margin-top:0.875rem}.block{display:block}.inline-block{display:inline-block}.flex{display:flex}.grid{display:grid}.hidden{display:none}.h-12{height:3rem}.h-2\.5{height:0.625rem}.h-full{height:100%}.max-h-\[380px\]{max-height:380px}.max-h-\[90vh\]{max-height:90vh}.w-12{width:3rem}.w-full{width:100%}.min-w-0{min-width:0px}.max-w-2xl{max-width:42rem}.max-w-3xl{max-width:48rem}.max-w-7xl{max-width:80rem}.max-w-\[92vw\]{max-width:92vw}.max-w-md{max-width:28rem}.max-w-xl{max-width:36rem}.flex-1{flex:1 1 0%}.shrink-0{flex-shrink:0}.-translate-x-1\/2{--tw-translate-x:-50%;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.cursor-pointer{cursor:pointer}.resize-none{resize:none}.grid-cols-1{grid-template-columns:repeat(1, minmax(0, 1fr))}.grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.grid-cols-5{grid-template-columns:repeat(5, minmax(0, 1fr))}.flex-col{flex-direction:column}.flex-wrap{flex-wrap:wrap}.items-start{align-items:flex-start}.items-center{align-items:center}.justify-end{justify-content:flex-end}.justify-center{justify-content:center}.justify-between{justify-content:space-between}.gap-1{gap:0.25rem}.gap-1\.5{gap:0.375rem}.gap-2{gap:0.5rem}.gap-2\.5{gap:0.625rem}.gap-3{gap:0.75rem}.gap-4{gap:1rem}.space-y-2 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.5rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.5rem * var(--tw-space-y-reverse))}.space-y-2\.5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.625rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.625rem * var(--tw-space-y-reverse))}.space-y-3\.5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.875rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.875rem * var(--tw-space-y-reverse))}.space-y-5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1.25rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.25rem * var(--tw-space-y-reverse))}.overflow-hidden{overflow:hidden}.overflow-y-auto{overflow-y:auto}.truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rounded-2xl{border-radius:1rem}.rounded-3xl{border-radius:1.5rem}.rounded-full{border-radius:9999px}.rounded-lg{border-radius:0.5rem}.rounded-xl{border-radius:0.75rem}.border{border-width:1px}.border-2{border-width:2px}.border-b{border-bottom-width:1px}.border-t{border-top-width:1px}.border-dashed{border-style:dashed}.border-amber-200{--tw-border-opacity:1;border-color:rgb(253 230 138 / var(--tw-border-opacity, 1))}.border-amber-200\/80{border-color:rgb(253 230 138 / 0.8)}.border-amber-300{--tw-border-opacity:1;border-color:rgb(252 211 77 / var(--tw-border-opacity, 1))}.border-emerald-200{--tw-border-opacity:1;border-color:rgb(167 243 208 / var(--tw-border-opacity, 1))}.border-emerald-300{--tw-border-opacity:1;border-color:rgb(110 231 183 / var(--tw-border-opacity, 1))}.border-indigo-200{--tw-border-opacity:1;border-color:rgb(199 210 254 / var(--tw-border-opacity, 1))}.border-rose-200{--tw-border-opacity:1;border-color:rgb(254 205 211 / var(--tw-border-opacity, 1))}.border-sky-200{--tw-border-opacity:1;border-color:rgb(186 230 253 / var(--tw-border-opacity, 1))}.border-slate-200{--tw-border-opacity:1;border-color:rgb(226 232 240 / var(--tw-border-opacity, 1))}.border-slate-300{--tw-border-opacity:1;border-color:rgb(203 213 225 / var(--tw-border-opacity, 1))}.border-white\/80{border-color:rgb(255 255 255 / 0.8)}.border-indigo-600{--tw-border-opacity:1;border-color:rgb(79 70 229 / var(--tw-border-opacity, 1))}.bg-amber-50{--tw-bg-opacity:1;background-color:rgb(255 251 235 / var(--tw-bg-opacity, 1))}.bg-amber-500{--tw-bg-opacity:1;background-color:rgb(245 158 11 / var(--tw-bg-opacity, 1))}.bg-emerald-50{--tw-bg-opacity:1;background-color:rgb(236 253 245 / var(--tw-bg-opacity, 1))}.bg-emerald-600{--tw-bg-opacity:1;background-color:rgb(5 150 105 / var(--tw-bg-opacity, 1))}.bg-indigo-50{--tw-bg-opacity:1;background-color:rgb(238 242 255 / var(--tw-bg-opacity, 1))}.bg-indigo-600{--tw-bg-opacity:1;background-color:rgb(79 70 229 / var(--tw-bg-opacity, 1))}.bg-rose-100{--tw-bg-opacity:1;background-color:rgb(255 228 230 / var(--tw-bg-opacity, 1))}.bg-rose-50{--tw-bg-opacity:1;background-color:rgb(255 241 242 / var(--tw-bg-opacity, 1))}.bg-rose-600{--tw-bg-opacity:1;background-color:rgb(225 29 72 / var(--tw-bg-opacity, 1))}.bg-sky-50{--tw-bg-opacity:1;background-color:rgb(240 249 255 / var(--tw-bg-opacity, 1))}.bg-sky-600{--tw-bg-opacity:1;background-color:rgb(2 132 199 / var(--tw-bg-opacity, 1))}.bg-slate-100{--tw-bg-opacity:1;background-color:rgb(241 245 249 / var(--tw-bg-opacity, 1))}.bg-slate-200{--tw-bg-opacity:1;background-color:rgb(226 232 240 / var(--tw-bg-opacity, 1))}.bg-slate-50{--tw-bg-opacity:1;background-color:rgb(248 250 252 / var(--tw-bg-opacity, 1))}.bg-slate-900\/50{background-color:rgb(15 23 42 / 0.5)}.bg-slate-900\/60{background-color:rgb(15 23 42 / 0.6)}.bg-white{--tw-bg-opacity:1;background-color:rgb(255 255 255 / var(--tw-bg-opacity, 1))}.bg-white\/20{background-color:rgb(255 255 255 / 0.2)}.bg-white\/85{background-color:rgb(255 255 255 / 0.85)}.bg-gradient-to-r{background-image:linear-gradient(to right, var(--tw-gradient-stops))}.from-amber-400{--tw-gradient-from:#fbbf24 var(--tw-gradient-from-position);--tw-gradient-to:rgb(251 191 36 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-emerald-500{--tw-gradient-from:#10b981 var(--tw-gradient-from-position);--tw-gradient-to:rgb(16 185 129 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-indigo-500{--tw-gradient-from:#6366f1 var(--tw-gradient-from-position);--tw-gradient-to:rgb(99 102 241 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.via-orange-400{--tw-gradient-to:rgb(251 146 60 / 0)  var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), #fb923c var(--tw-gradient-via-position), var(--tw-gradient-to)}.via-sky-500{--tw-gradient-to:rgb(14 165 233 / 0)  var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), #0ea5e9 var(--tw-gradient-via-position), var(--tw-gradient-to)}.via-teal-500{--tw-gradient-to:rgb(20 184 166 / 0)  var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), #14b8a6 var(--tw-gradient-via-position), var(--tw-gradient-to)}.to-amber-500{--tw-gradient-to:#f59e0b var(--tw-gradient-to-position)}.to-emerald-500{--tw-gradient-to:#10b981 var(--tw-gradient-to-position)}.to-sky-500{--tw-gradient-to:#0ea5e9 var(--tw-gradient-to-position)}.to-teal-600{--tw-gradient-to:#0d9488 var(--tw-gradient-to-position)}.p-2\.5{padding:0.625rem}.p-3{padding:0.75rem}.p-3\.5{padding:0.875rem}.p-4{padding:1rem}.p-5{padding:1.25rem}.px-2{padding-left:0.5rem;padding-right:0.5rem}.px-2\.5{padding-left:0.625rem;padding-right:0.625rem}.px-3{padding-left:0.75rem;padding-right:0.75rem}.px-3\.5{padding-left:0.875rem;padding-right:0.875rem}.px-4{padding-left:1rem;padding-right:1rem}.px-5{padding-left:1.25rem;padding-right:1.25rem}.px-6{padding-left:1.5rem;padding-right:1.5rem}.py-0\.5{padding-top:0.125rem;padding-bottom:0.125rem}.py-1{padding-top:0.25rem;padding-bottom:0.25rem}.py-1\.5{padding-top:0.375rem;padding-bottom:0.375rem}.py-2{padding-top:0.5rem;padding-bottom:0.5rem}.py-2\.5{padding-top:0.625rem;padding-bottom:0.625rem}.py-3{padding-top:0.75rem;padding-bottom:0.75rem}.py-3\.5{padding-top:0.875rem;padding-bottom:0.875rem}.py-4{padding-top:1rem;padding-bottom:1rem}.py-5{padding-top:1.25rem;padding-bottom:1.25rem}.pr-1{padding-right:0.25rem}.pt-2{padding-top:0.5rem}.text-left{text-align:left}.text-center{text-align:center}.text-2xl{font-size:1.5rem;line-height:2rem}.text-\[10px\]{font-size:10px}.text-\[11px\]{font-size:11px}.text-base{font-size:1rem;line-height:1.5rem}.text-lg{font-size:1.125rem;line-height:1.75rem}.text-sm{font-size:0.875rem;line-height:1.25rem}.text-xl{font-size:1.25rem;line-height:1.75rem}.text-xs{font-size:0.75rem;line-height:1rem}.text-4xl{font-size:2.25rem;line-height:2.5rem}.font-bold{font-weight:700}.font-extrabold{font-weight:800}.font-medium{font-weight:500}.font-semibold{font-weight:600}.uppercase{text-transform:uppercase}.leading-relaxed{line-height:1.625}.leading-snug{line-height:1.375}.leading-tight{line-height:1.25}.tracking-tight{letter-spacing:-0.025em}.tracking-wider{letter-spacing:0.05em}.text-amber-700{--tw-text-opacity:1;color:rgb(180 83 9 / var(--tw-text-opacity, 1))}.text-amber-900{--tw-text-opacity:1;color:rgb(120 53 15 / var(--tw-text-opacity, 1))}.text-amber-950{--tw-text-opacity:1;color:rgb(69 26 3 / var(--tw-text-opacity, 1))}.text-amber-950\/80{color:rgb(69 26 3 / 0.8)}.text-emerald-700{--tw-text-opacity:1;color:rgb(4 120 87 / var(--tw-text-opacity, 1))}.text-emerald-900{--tw-text-opacity:1;color:rgb(6 78 59 / var(--tw-text-opacity, 1))}.text-emerald-950{--tw-text-opacity:1;color:rgb(2 44 34 / var(--tw-text-opacity, 1))}.text-indigo-900{--tw-text-opacity:1;color:rgb(49 46 129 / var(--tw-text-opacity, 1))}.text-indigo-950{--tw-text-opacity:1;color:rgb(30 27 75 / var(--tw-text-opacity, 1))}.text-rose-700{--tw-text-opacity:1;color:rgb(190 18 60 / var(--tw-text-opacity, 1))}.text-rose-800{--tw-text-opacity:1;color:rgb(159 18 57 / var(--tw-text-opacity, 1))}.text-rose-900{--tw-text-opacity:1;color:rgb(136 19 55 / var(--tw-text-opacity, 1))}.text-sky-900{--tw-text-opacity:1;color:rgb(12 74 110 / var(--tw-text-opacity, 1))}.text-slate-500{--tw-text-opacity:1;color:rgb(100 116 139 / var(--tw-text-opacity, 1))}.text-slate-600{--tw-text-opacity:1;color:rgb(71 85 105 / var(--tw-text-opacity, 1))}.text-slate-700{--tw-text-opacity:1;color:rgb(51 65 85 / var(--tw-text-opacity, 1))}.text-slate-800{--tw-text-opacity:1;color:rgb(30 41 59 / var(--tw-text-opacity, 1))}.text-slate-900{--tw-text-opacity:1;color:rgb(15 23 42 / var(--tw-text-opacity, 1))}.text-slate-950{--tw-text-opacity:1;color:rgb(2 6 23 / var(--tw-text-opacity, 1))}.text-white{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.text-indigo-600{--tw-text-opacity:1;color:rgb(79 70 229 / var(--tw-text-opacity, 1))}.text-indigo-800{--tw-text-opacity:1;color:rgb(55 48 163 / var(--tw-text-opacity, 1))}.antialiased{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}.opacity-80{opacity:0.8}.opacity-90{opacity:0.9}.shadow-2xl{--tw-shadow:0 25px 50px -12px rgb(0 0 0 / 0.25);--tw-shadow-colored:0 25px 50px -12px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-xl{--tw-shadow:0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 20px 25px -5px var(--tw-shadow-color), 0 8px 10px -6px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-sm{--tw-shadow:0 1px 2px 0 rgb(0 0 0 / 0.05);--tw-shadow-colored:0 1px 2px 0 var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.backdrop-blur-sm{--tw-backdrop-blur:blur(4px);-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.transition-all{transition-property:all;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.duration-300{transition-duration:300ms}.selection\:bg-amber-200 *::selection{--tw-bg-opacity:1;background-color:rgb(253 230 138 / var(--tw-bg-opacity, 1))}.selection\:text-slate-900 *::selection{--tw-text-opacity:1;color:rgb(15 23 42 / var(--tw-text-opacity, 1))}.selection\:bg-amber-200::selection{--tw-bg-opacity:1;background-color:rgb(253 230 138 / var(--tw-bg-opacity, 1))}.selection\:text-slate-900::selection{--tw-text-opacity:1;color:rgb(15 23 42 / var(--tw-text-opacity, 1))}.hover\:border-rose-200:hover{--tw-border-opacity:1;border-color:rgb(254 205 211 / var(--tw-border-opacity, 1))}.hover\:border-indigo-300:hover{--tw-border-opacity:1;border-color:rgb(165 180 252 / var(--tw-border-opacity, 1))}.hover\:bg-amber-100:hover{--tw-bg-opacity:1;background-color:rgb(254 243 199 / var(--tw-bg-opacity, 1))}.hover\:bg-amber-50:hover{--tw-bg-opacity:1;background-color:rgb(255 251 235 / var(--tw-bg-opacity, 1))}.hover\:bg-amber-600:hover{--tw-bg-opacity:1;background-color:rgb(217 119 6 / var(--tw-bg-opacity, 1))}.hover\:bg-emerald-700:hover{--tw-bg-opacity:1;background-color:rgb(4 120 87 / var(--tw-bg-opacity, 1))}.hover\:bg-indigo-700:hover{--tw-bg-opacity:1;background-color:rgb(67 56 202 / var(--tw-bg-opacity, 1))}.hover\:bg-rose-100:hover{--tw-bg-opacity:1;background-color:rgb(255 228 230 / var(--tw-bg-opacity, 1))}.hover\:bg-rose-50:hover{--tw-bg-opacity:1;background-color:rgb(255 241 242 / var(--tw-bg-opacity, 1))}.hover\:bg-rose-700:hover{--tw-bg-opacity:1;background-color:rgb(190 18 60 / var(--tw-bg-opacity, 1))}.hover\:bg-sky-100:hover{--tw-bg-opacity:1;background-color:rgb(224 242 254 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-200:hover{--tw-bg-opacity:1;background-color:rgb(226 232 240 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-50:hover{--tw-bg-opacity:1;background-color:rgb(248 250 252 / var(--tw-bg-opacity, 1))}.hover\:bg-white:hover{--tw-bg-opacity:1;background-color:rgb(255 255 255 / var(--tw-bg-opacity, 1))}.hover\:bg-white\/30:hover{background-color:rgb(255 255 255 / 0.3)}.hover\:bg-indigo-50:hover{--tw-bg-opacity:1;background-color:rgb(238 242 255 / var(--tw-bg-opacity, 1))}.hover\:from-emerald-600:hover{--tw-gradient-from:#059669 var(--tw-gradient-from-position);--tw-gradient-to:rgb(5 150 105 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.hover\:to-teal-700:hover{--tw-gradient-to:#0f766e var(--tw-gradient-to-position)}.hover\:text-rose-700:hover{--tw-text-opacity:1;color:rgb(190 18 60 / var(--tw-text-opacity, 1))}.hover\:text-rose-950:hover{--tw-text-opacity:1;color:rgb(76 5 25 / var(--tw-text-opacity, 1))}.focus\:border-emerald-500:focus{--tw-border-opacity:1;border-color:rgb(16 185 129 / var(--tw-border-opacity, 1))}.focus\:border-indigo-400:focus{--tw-border-opacity:1;border-color:rgb(129 140 248 / var(--tw-border-opacity, 1))}.focus\:outline-none:focus{outline:2px solid transparent;outline-offset:2px}@media (min-width: 640px){.sm\:col-span-1{grid-column:span 1 / span 1}.sm\:mb-4{margin-bottom:1rem}.sm\:mb-6{margin-bottom:1.5rem}.sm\:flex{display:flex}.sm\:w-auto{width:auto}.sm\:grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.sm\:grid-cols-9{grid-template-columns:repeat(9, minmax(0, 1fr))}.sm\:grid-cols-4{grid-template-columns:repeat(4, minmax(0, 1fr))}.sm\:flex-row{flex-direction:row}.sm\:flex-wrap{flex-wrap:wrap}.sm\:items-center{align-items:center}.sm\:justify-between{justify-content:space-between}.sm\:gap-2{gap:0.5rem}.sm\:gap-2\.5{gap:0.625rem}.sm\:gap-4{gap:1rem}.sm\:gap-5{gap:1.25rem}.sm\:p-3\.5{padding:0.875rem}.sm\:p-5{padding:1.25rem}.sm\:p-6{padding:1.5rem}.sm\:px-5{padding-left:1.25rem;padding-right:1.25rem}.sm\:px-6{padding-left:1.5rem;padding-right:1.5rem}.sm\:py-6{padding-top:1.5rem;padding-bottom:1.5rem}.sm\:text-2xl{font-size:1.5rem;line-height:2rem}.sm\:text-3xl{font-size:1.875rem;line-height:2.25rem}.sm\:text-base{font-size:1rem;line-height:1.5rem}.sm\:text-lg{font-size:1.125rem;line-height:1.75rem}.sm\:text-sm{font-size:0.875rem;line-height:1.25rem}.sm\:text-xl{font-size:1.25rem;line-height:1.75rem}}@media (min-width: 1024px){.lg\:sticky{position:sticky}.lg\:top-5{top:1.25rem}.lg\:order-1{order:1}.lg\:order-2{order:2}.lg\:w-80{width:20rem}.lg\:grid-cols-1{grid-template-columns:repeat(1, minmax(0, 1fr))}.lg\:grid-cols-4{grid-template-columns:repeat(4, minmax(0, 1fr))}.lg\:flex-row{flex-direction:row}}@media (min-width: 1280px){.xl\:block{display:block}.xl\:flex{display:flex}.xl\:hidden{display:none}.xl\:w-\[320px\]{width:320px}.xl\:flex-row{flex-direction:row}.xl\:items-center{align-items:center}.xl\:justify-between{justify-content:space-between}}</style></head>
+<body class="antialiased selection:bg-amber-200 selection:text-slate-900">
+  <!-- მინი-კონფეტის ფენა სწორი პასუხებისთვის -->
+  <div id="mini-confetti-layer" class="fixed inset-0 pointer-events-none z-50 overflow-hidden"></div>
+
+  <!-- სწორი პასუხის გამამხნევებელი ბანერი -->
+  <div id="celebration-banner" class="hidden fixed top-5 left-1/2 -translate-x-1/2 z-50 bg-gradient-to-r from-emerald-500 via-teal-500 to-sky-500 text-white px-6 py-3.5 rounded-2xl shadow-xl border-2 border-white/80 flex items-center gap-3 animate-pop max-w-[92vw]">
+    <span class="text-2xl" aria-hidden="true">🌟</span>
+    <span id="celebration-banner-text" class="text-base sm:text-lg font-extrabold tracking-tight text-center">ყოჩაღ!</span>
+    <span class="text-2xl" aria-hidden="true">🎉</span>
+  </div>
+
+  <div class="max-w-7xl mx-auto px-3 sm:px-5 py-3 sm:py-6">
+    <div class="flex flex-col lg:flex-row gap-4 sm:gap-5 items-start">
+
+      <!-- =================================================================== -->
+      <!-- 1. მარცხენა პანელი: მობილურზე გადადის ქვემოთ (order-2 lg:order-1)   -->
+      <!-- =================================================================== -->
+      <aside aria-label="მოსწავლეების მართვის პანელი" class="order-2 lg:order-1 w-full lg:w-80 xl:w-[320px] shrink-0 card-surface rounded-3xl p-4 sm:p-5 lg:sticky lg:top-5">
+        <div class="flex items-center justify-between gap-2 mb-3">
+          <div>
+            <h2 class="text-base font-extrabold text-slate-900 flex items-center gap-2">
+              <span aria-hidden="true">🎒</span>
+              <span>მოსწავლეები</span>
+            </h2>
+            <p class="text-xs text-slate-500">შედეგები ინახება ავტომატურად</p>
+          </div>
+          <span id="students-count-badge" class="text-xs font-bold bg-slate-100 text-slate-700 px-2.5 py-1 rounded-full">0 მოსწავლე</span>
+        </div>
+
+        <!-- მასწავლებლის საცდელი რეჟიმი -->
+        <button id="demo-mode-btn" type="button" class="tactile-btn w-full mb-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-amber-50 text-slate-700 p-2.5 text-left flex items-center justify-between gap-2 cursor-pointer">
+          <div>
+            <div class="text-sm font-bold">მასწავლებლის საცდელი რეჟიმი</div>
+            <div class="text-[11px] text-slate-500">რეიტინგში არ მონაწილეობს</div>
+          </div>
+          <span id="demo-mode-indicator" class="text-[11px] font-bold px-2.5 py-1 rounded-full bg-slate-200 text-slate-600 shrink-0">ჩართვა</span>
+        </button>
+
+        <!-- ახალი მოსწავლის დამატების ფორმა -->
+        <form id="add-student-form" class="bg-slate-50 border border-slate-200 rounded-xl p-3 mb-4 space-y-2">
+          <div class="text-xs font-bold text-slate-600">მოსწავლის დამატება</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2">
+            <input id="student-first-name" type="text" placeholder="სახელი" autocomplete="off" class="w-full bg-white border border-slate-200 focus:border-indigo-400 focus:outline-none rounded-xl px-3 py-2 text-sm text-slate-800">
+            <input id="student-last-name" type="text" placeholder="გვარი" autocomplete="off" class="w-full bg-white border border-slate-200 focus:border-indigo-400 focus:outline-none rounded-xl px-3 py-2 text-sm text-slate-800">
+          </div>
+          <div id="add-student-error" class="hidden text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5"></div>
+          <button type="submit" class="tactile-btn w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm py-2.5 rounded-xl cursor-pointer">
+            + დამატება
+          </button>
+        </form>
+
+        <!-- რეგისტრირებული მოსწავლეების სია (იწყება ცარიელი) -->
+        <div>
+          <div class="text-xs font-bold text-slate-500 mb-2">მოსწავლეების სია</div>
+          <div id="students-list" class="space-y-2 max-h-[380px] overflow-y-auto pr-1 nice-scroll">
+          <div class="bg-slate-50 border border-dashed border-slate-300 rounded-xl p-4 text-center text-xs text-slate-500">
+            სია ცარიელია.<br>დაამატეთ მოსწავლე ან ჩართეთ <strong>მასწავლებლის საცდელი რეჟიმი</strong>.
+          </div>
+        </div>
+        </div>
+      </aside>
+
+      <!-- =================================================================== -->
+      <!-- 2. მთავარი ნაწილი: მობილურზე ჩანს პირველი (order-1 lg:order-2)       -->
+      <!-- =================================================================== -->
+      <div class="order-1 lg:order-2 flex-1 w-full min-w-0">
+
+        <!-- ზედა პანელი -->
+        <header class="card-surface rounded-3xl p-3.5 sm:p-5 mb-3 sm:mb-4">
+          <div class="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3 sm:gap-4">
+            <div class="flex items-center justify-between gap-2 xl:block">
+              <div>
+                <h1 class="text-lg sm:text-2xl font-extrabold text-slate-900 tracking-tight leading-snug">
+                  ქართული ასოების თამაში
+                </h1>
+                <p class="text-xs sm:text-sm text-slate-500 mt-0.5 font-medium">
+                  ასოები: ა, ი, თ, ს, ხ, ო, ე, უ, ძ
+                </p>
+              </div>
+              <div class="flex xl:hidden items-center gap-1.5 shrink-0">
+                <div class="bg-amber-50 border border-amber-200/80 rounded-2xl px-2.5 py-1.5 flex items-center gap-1">
+                  <span class="text-base" aria-hidden="true">⭐</span>
+                  <span id="stars-count-mobile" class="text-sm font-extrabold text-amber-900">0</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- ქულები და მთავარი ღილაკები -->
+            <div class="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
+              <div class="hidden xl:flex bg-amber-50 border border-amber-200 rounded-2xl px-3.5 py-2 items-center gap-2">
+                <span class="text-lg" aria-hidden="true">⭐</span>
+                <div>
+                  <div class="text-[10px] uppercase font-bold text-amber-700">ქულა</div>
+                  <div id="stars-count" class="text-base sm:text-lg font-extrabold text-amber-900 leading-tight">0</div>
+                </div>
+              </div>
+
+              <div class="hidden sm:flex bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2 items-center gap-2">
+                <span class="text-lg" aria-hidden="true">🎯</span>
+                <div>
+                  <div class="text-[10px] uppercase font-bold text-slate-600">შესრულებული</div>
+                  <div id="completed-count" class="text-base sm:text-lg font-extrabold text-slate-900 leading-tight">0 / 28</div>
+                </div>
+              </div>
+
+              <button id="sound-toggle-btn" type="button" aria-label="ხმის ჩართვა/გამორთვა" title="ხმის ჩართვა/გამორთვა" class="tactile-btn bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 font-bold text-sm px-3 py-2.5 rounded-2xl cursor-pointer text-center">🔊</button>
+
+              <button id="my-profile-btn" type="button" class="tactile-btn bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 font-bold text-xs sm:text-sm px-3 py-2.5 rounded-2xl cursor-pointer text-center">
+                👤 პროფილი
+              </button>
+
+              <button id="share-game-btn" type="button" class="tactile-btn bg-sky-50 hover:bg-sky-100 text-sky-900 border border-sky-200 font-bold text-xs sm:text-sm px-3 py-2.5 rounded-2xl cursor-pointer text-center">
+                📤 გაზიარება
+              </button>
+
+              <button id="finish-game-btn" type="button" class="tactile-btn bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white font-bold text-xs sm:text-sm px-3.5 py-2.5 rounded-2xl cursor-pointer text-center">
+                🏆 დასრულება
+              </button>
+
+              <button id="new-game-btn" type="button" class="col-span-2 sm:col-span-1 tactile-btn bg-slate-100 hover:bg-rose-50 text-slate-700 hover:text-rose-700 border border-slate-200 hover:border-rose-200 font-bold text-xs sm:text-sm px-3.5 py-2.5 rounded-2xl cursor-pointer text-center">
+                🔄 ახალი თამაში
+              </button>
+            </div>
+          </div>
+
+          <!-- აქტიური მოსწავლის / რეჟიმის ბანერი -->
+          <div id="active-player-banner" class="mt-3.5 rounded-xl border border-rose-200 bg-rose-50 text-rose-900 px-3.5 py-2 text-xs sm:text-sm font-bold">⚠️ გთხოვთ, აირჩიოთ ან დაამატოთ მოსწავლე (ან ჩართოთ მასწავლებლის საცდელი რეჟიმი)</div>
+
+          <!-- პროგრესის ზოლი -->
+          <div class="mt-2.5">
+            <div class="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+              <div id="progress-bar" class="h-full bg-gradient-to-r from-indigo-500 via-sky-500 to-emerald-500 rounded-full transition-all duration-300" style="width: 0%;"></div>
+            </div>
+          </div>
+        </header>
+
+        <!-- 9 ნასწავლი ასოს მარტივი ზოლი -->
+        <section aria-label="ნასწავლი ასოების დაფა" class="card-surface rounded-3xl p-2.5 sm:p-3.5 mb-3 sm:mb-4">
+          <div id="letter-reference-grid" class="grid grid-cols-5 sm:grid-cols-9 gap-1.5 sm:gap-2"><button type="button" class="tactile-btn rounded-xl py-2.5 text-2xl font-extrabold border cursor-pointer bg-indigo-600 text-white border-indigo-600">ა</button><button type="button" class="tactile-btn rounded-xl py-2.5 text-2xl font-extrabold border cursor-pointer bg-slate-50 hover:bg-indigo-50 text-slate-900 border-slate-200">ი</button><button type="button" class="tactile-btn rounded-xl py-2.5 text-2xl font-extrabold border cursor-pointer bg-slate-50 hover:bg-indigo-50 text-slate-900 border-slate-200">თ</button><button type="button" class="tactile-btn rounded-xl py-2.5 text-2xl font-extrabold border cursor-pointer bg-slate-50 hover:bg-indigo-50 text-slate-900 border-slate-200">ს</button><button type="button" class="tactile-btn rounded-xl py-2.5 text-2xl font-extrabold border cursor-pointer bg-slate-50 hover:bg-indigo-50 text-slate-900 border-slate-200">ხ</button><button type="button" class="tactile-btn rounded-xl py-2.5 text-2xl font-extrabold border cursor-pointer bg-slate-50 hover:bg-indigo-50 text-slate-900 border-slate-200">ო</button><button type="button" class="tactile-btn rounded-xl py-2.5 text-2xl font-extrabold border cursor-pointer bg-slate-50 hover:bg-indigo-50 text-slate-900 border-slate-200">ე</button><button type="button" class="tactile-btn rounded-xl py-2.5 text-2xl font-extrabold border cursor-pointer bg-slate-50 hover:bg-indigo-50 text-slate-900 border-slate-200">უ</button><button type="button" class="tactile-btn rounded-xl py-2.5 text-2xl font-extrabold border cursor-pointer bg-slate-50 hover:bg-indigo-50 text-slate-900 border-slate-200">ძ</button></div>
+        </section>
+
+        <!-- 4 სავარჯიშო რეჟიმი მკაცრი თანმიმდევრობით -->
+        <nav aria-label="სავარჯიშო რეჟიმები" class="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-2.5 mb-3 sm:mb-4">
+          <button id="tab-odd" type="button" class="tactile-btn mode-tab bg-indigo-600 text-white border-indigo-600 rounded-xl p-3.5 text-left cursor-pointer border">
+            <div class="text-[11px] font-bold uppercase opacity-80 flex items-center justify-between">
+              <span>რეჟიმი</span>
+              <span class="tab-status text-[10px] font-extrabold opacity-80"></span>
+            </div>
+            <div class="text-xs sm:text-base font-extrabold mt-0.5 truncate">🔍 ზედმეტი ასო</div>
+          </button>
+
+          <button id="tab-missing" type="button" class="tactile-btn mode-tab bg-white text-slate-800 border-slate-200 hover:border-indigo-300 rounded-xl p-3.5 text-left cursor-pointer border">
+            <div class="text-[11px] font-bold uppercase text-indigo-600 flex items-center justify-between">
+              <span>რეჟიმი</span>
+              <span class="tab-status text-[10px] font-extrabold opacity-80"></span>
+            </div>
+            <div class="text-xs sm:text-base font-extrabold mt-0.5 truncate">🧩 ჩასვი ასო</div>
+          </button>
+
+          <button id="tab-build" type="button" class="tactile-btn mode-tab bg-white text-slate-800 border-slate-200 hover:border-indigo-300 rounded-xl p-3.5 text-left cursor-pointer border">
+            <div class="text-[11px] font-bold uppercase text-indigo-600 flex items-center justify-between">
+              <span>რეჟიმი</span>
+              <span class="tab-status text-[10px] font-extrabold opacity-80"></span>
+            </div>
+            <div class="text-xs sm:text-base font-extrabold mt-0.5 truncate">🔤 სიტყვის აწყობა</div>
+          </button>
+
+          <button id="tab-sentence" type="button" class="tactile-btn mode-tab bg-white text-slate-800 border-slate-200 hover:border-indigo-300 rounded-xl p-3.5 text-left cursor-pointer border">
+            <div class="text-[11px] font-bold uppercase text-indigo-600 flex items-center justify-between">
+              <span>რეჟიმი</span>
+              <span class="tab-status text-[10px] font-extrabold opacity-80"></span>
+            </div>
+            <div class="text-xs sm:text-base font-extrabold mt-0.5 truncate">📝 წინადადებები</div>
+          </button>
+        </nav>
+
+        <!-- გაფრთხილების შეტყობინება -->
+        <div id="player-warning-toast" class="hidden mb-3 sm:mb-4 bg-rose-50 border border-rose-200 text-rose-900 rounded-2xl px-4 py-3 text-xs sm:text-sm font-bold flex items-center justify-between gap-2 animate-pop">
+          <span id="player-warning-text">გთხოვთ, აირჩიოთ ან დაამატოთ მოსწავლე (ან ჩართოთ მასწავლებლის საცდელი რეჟიმი).</span>
+          <button id="close-warning-toast" type="button" class="text-rose-700 hover:text-rose-950 font-extrabold px-2 py-0.5 cursor-pointer">✕</button>
+        </div>
+
+        <!-- სავარჯიშოს ძირითადი კონტეინერი -->
+        <main id="exercise-container" class="card-surface rounded-3xl p-4 sm:p-6 mb-4 sm:mb-6">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-5">
+          <div>
+            <span class="inline-block bg-indigo-50 text-indigo-800 text-xs font-bold px-3 py-1 rounded-full mb-1.5">
+              1 / 6
+            </span>
+            <h2 class="text-xl font-extrabold text-slate-900">🔍 ზედმეტი ასო? ❓</h2>
+          </div>
+          
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5" id="odd-options-grid"><button type="button" class="tactile-btn rounded-xl py-5 text-4xl font-extrabold border cursor-pointer bg-white hover:bg-indigo-50 text-slate-900 border-slate-200">ა</button><button type="button" class="tactile-btn rounded-xl py-5 text-4xl font-extrabold border cursor-pointer bg-white hover:bg-indigo-50 text-slate-900 border-slate-200">თ</button><button type="button" class="tactile-btn rounded-xl py-5 text-4xl font-extrabold border cursor-pointer bg-white hover:bg-indigo-50 text-slate-900 border-slate-200">მ</button><button type="button" class="tactile-btn rounded-xl py-5 text-4xl font-extrabold border cursor-pointer bg-white hover:bg-indigo-50 text-slate-900 border-slate-200">ო</button></div>
+
+        <div id="odd-feedback"></div>
+
+        <div class="flex flex-wrap items-center justify-center gap-2.5">
+          <button id="odd-check-btn" type="button" class="tactile-btn bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-sm sm:text-base px-6 py-3 rounded-2xl shadow-sm cursor-pointer">✅ შემოწმება</button>
+          <button id="odd-next-btn" type="button" class="tactile-btn bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm sm:text-base px-6 py-3 rounded-2xl shadow-sm cursor-pointer">➡️ შემდეგი</button>
+          <button id="odd-hint-btn" type="button" class="tactile-btn bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold text-sm px-4 py-2.5 rounded-xl cursor-pointer">💡 მინიშნება</button>
+          <button id="odd-clear-btn" type="button" class="tactile-btn bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm px-4 py-2.5 rounded-xl cursor-pointer">🧹 გასუფთავება</button>
+        </div>
+      </main>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================= -->
+  <!-- მოდალური ფანჯარა 1: ინდივიდუალური პროფილი და გაზიარება                -->
+  <!-- ======================================================================= -->
+  <div id="profile-modal" class="hidden fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-white w-full max-w-2xl rounded-3xl shadow-2xl border border-slate-200 overflow-hidden animate-pop max-h-[90vh] flex flex-col">
+      <div class="bg-indigo-600 text-white px-5 sm:px-6 py-4 flex items-center justify-between gap-3">
+        <div>
+          <div class="text-xs font-bold uppercase tracking-wider opacity-90">ინდივიდუალური პროფილი</div>
+          <h3 id="profile-modal-name" class="text-xl sm:text-2xl font-extrabold mt-0.5">—</h3>
+        </div>
+        <button id="close-profile-modal" type="button" class="tactile-btn bg-white/20 hover:bg-white/30 text-white font-bold px-3.5 py-2 rounded-xl text-sm cursor-pointer">
+          დახურვა
+        </button>
+      </div>
+      <div id="profile-modal-body" class="p-5 sm:p-6 overflow-y-auto space-y-5"></div>
+    </div>
+  </div>
+
+  <!-- ======================================================================= -->
+  <!-- მოდალური ფანჯარა 2: მოსწავლის რედაქტირება                              -->
+  <!-- ======================================================================= -->
+  <div id="edit-student-modal" class="hidden fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-white w-full max-w-md rounded-3xl shadow-2xl border border-slate-200 overflow-hidden animate-pop">
+      <div class="bg-amber-50 border-b border-amber-200 px-5 py-4 flex items-center justify-between">
+        <h3 class="text-lg font-extrabold text-amber-950">მოსწავლის რედაქტირება</h3>
+        <button id="close-edit-modal" type="button" class="tactile-btn bg-white hover:bg-amber-100 text-slate-700 font-bold px-3 py-1.5 rounded-xl text-sm cursor-pointer">✕</button>
+      </div>
+      <form id="edit-student-form" class="p-5 space-y-3.5">
+        <input id="edit-student-id" type="hidden">
+        <div>
+          <label for="edit-first-name" class="block text-xs font-bold text-slate-600 mb-1">სახელი</label>
+          <input id="edit-first-name" type="text" class="w-full border border-slate-300 focus:border-indigo-400 focus:outline-none rounded-xl px-3.5 py-2.5 text-sm font-semibold text-slate-900">
+        </div>
+        <div>
+          <label for="edit-last-name" class="block text-xs font-bold text-slate-600 mb-1">გვარი</label>
+          <input id="edit-last-name" type="text" class="w-full border border-slate-300 focus:border-indigo-400 focus:outline-none rounded-xl px-3.5 py-2.5 text-sm font-semibold text-slate-900">
+        </div>
+        <div id="edit-student-error" class="hidden text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2"></div>
+        <div class="flex items-center justify-end gap-2.5 pt-2">
+          <button id="cancel-edit-btn" type="button" class="tactile-btn bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm px-4 py-2.5 rounded-xl cursor-pointer">გაუქმება</button>
+          <button type="submit" class="tactile-btn bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm px-5 py-2.5 rounded-xl cursor-pointer">შენახვა</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ======================================================================= -->
+  <!-- მოდალური ფანჯარა 3: დადასტურების ფანჯარა                               -->
+  <!-- ======================================================================= -->
+  <div id="confirm-modal" class="hidden fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-white w-full max-w-md rounded-3xl shadow-2xl border border-slate-200 overflow-hidden animate-pop">
+      <div class="p-5 sm:p-6">
+        <div class="w-12 h-12 rounded-2xl bg-rose-100 text-rose-700 text-2xl flex items-center justify-center mb-3">⚠️</div>
+        <h3 id="confirm-modal-title" class="text-lg sm:text-xl font-extrabold text-slate-900">მოქმედების დადასტურება</h3>
+        <p id="confirm-modal-text" class="text-sm text-slate-600 mt-1.5 leading-relaxed"></p>
+        <div class="flex items-center justify-end gap-2.5 mt-5">
+          <button id="confirm-cancel-btn" type="button" class="tactile-btn bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm px-4 py-2.5 rounded-xl cursor-pointer">გაუქმება</button>
+          <button id="confirm-ok-btn" type="button" class="tactile-btn bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm px-5 py-2.5 rounded-xl cursor-pointer">დიახ, დადასტურება</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================= -->
+  <!-- მოდალური ფანჯარა 4: საზეიმო რეიტინგი (Leaderboard)                      -->
+  <!-- ======================================================================= -->
+  <div id="leaderboard-modal" class="hidden fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="relative bg-white w-full max-w-3xl rounded-3xl shadow-2xl border-2 border-amber-300 overflow-hidden animate-pop max-h-[90vh] flex flex-col">
+      <div id="confetti-layer" class="absolute inset-0 overflow-hidden pointer-events-none z-10"></div>
+      <div class="relative z-20 bg-gradient-to-r from-amber-400 via-orange-400 to-amber-500 text-slate-900 px-5 sm:px-6 py-5 flex items-center justify-between gap-3">
+        <div>
+          <div class="text-xs font-extrabold uppercase tracking-wider text-amber-950/80">საზეიმო შეჯამება</div>
+          <h3 class="text-2xl sm:text-3xl font-extrabold flex items-center gap-2">
+            <span aria-hidden="true">🏆</span>
+            <span>საერთო რეიტინგი</span>
+          </h3>
+        </div>
+        <button id="close-leaderboard-modal" type="button" class="tactile-btn bg-white/85 hover:bg-white text-slate-900 font-extrabold px-4 py-2 rounded-xl text-sm cursor-pointer">დახურვა</button>
+      </div>
+      <div id="leaderboard-modal-body" class="relative z-20 p-5 sm:p-6 overflow-y-auto space-y-5"></div>
+      <div class="relative z-20 bg-slate-50 border-t border-slate-200 px-5 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-2.5">
+        <button id="lb-new-game-btn" type="button" class="tactile-btn bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 font-extrabold text-sm px-4 py-2.5 rounded-xl cursor-pointer">
+          🔄 ახალი თამაში
+        </button>
+        <button id="lb-continue-btn" type="button" class="tactile-btn bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-sm px-5 py-2.5 rounded-xl cursor-pointer">
+          თამაშში დაბრუნება
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================= -->
+  <!-- მოდალური ფანჯარა 5: თამაშის გაზიარება მშობლებისა და კოლეგებისთვის      -->
+  <!-- ======================================================================= -->
+  <div id="share-modal" class="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-white w-full max-w-xl rounded-3xl shadow-2xl border border-slate-200 overflow-hidden animate-pop max-h-[90vh] flex flex-col">
+      <div class="bg-sky-600 text-white px-5 sm:px-6 py-4 flex items-center justify-between gap-3">
+        <div>
+          <div class="text-xs font-bold uppercase tracking-wider opacity-90">მშობლებისა და კოლეგებისთვის</div>
+          <h3 class="text-xl sm:text-2xl font-extrabold mt-0.5">📤 თამაშის გაზიარება</h3>
+        </div>
+        <button id="close-share-modal" type="button" class="tactile-btn bg-white/20 hover:bg-white/30 text-white font-bold px-3.5 py-2 rounded-xl text-sm cursor-pointer">
+          დახურვა
+        </button>
+      </div>
+      <div class="p-5 sm:p-6 overflow-y-auto space-y-5">
+        <!-- მასწავლებლის ელფოსტა შედეგების მისაღებად -->
+        <div class="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 space-y-2.5">
+          <div class="text-sm font-extrabold text-emerald-950">✉️ 1. შედეგების მიღება მშობლებისგან</div>
+          <p class="text-xs text-emerald-900 leading-relaxed">
+            ჩაწერე შენი ელფოსტა. მშობელი როცა დააჭერს <strong>„პროფილი → ელფოსტით გაგზავნა“</strong>, შენი მისამართი ავტომატურად ჩაჯდება.
+          </p>
+          <div class="flex flex-col sm:flex-row gap-2">
+            <input id="teacher-email-input" type="email" placeholder="მაგ: teacher@example.com" class="flex-1 bg-white border border-emerald-300 focus:border-emerald-500 focus:outline-none rounded-xl px-3.5 py-2 text-sm text-slate-900">
+            <button id="save-teacher-email-btn" type="button" class="tactile-btn bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm px-4 py-2 rounded-xl cursor-pointer shrink-0">
+              შენახვა
+            </button>
+          </div>
+          <div id="teacher-email-saved-msg" class="hidden text-xs font-bold text-emerald-700">✓ ელფოსტა შენახულია!</div>
+        </div>
+
+        <!-- HTML ფაილის ჩამოტვირთვა გასაზიარებლად -->
+        <div class="bg-indigo-50 border border-indigo-200 rounded-2xl p-4 space-y-2.5">
+          <div class="text-sm font-extrabold text-indigo-950">💾 2. თამაშის ჩამოტვირთვა (1 ფაილი)</div>
+          <p class="text-xs text-indigo-900 leading-relaxed">
+            ჩამოტვირთე დასრულებული <strong>georgian-letters-exercise.html</strong> ფაილი და გაუგზავნე მშობლებს ან ატვირთე შენს გვერდზე (Google Drive, Padlet, Netlify Drop, GitHub Pages).
+          </p>
+          <button id="download-game-html-btn" type="button" class="tactile-btn w-full sm:w-auto bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm px-4 py-2.5 rounded-xl cursor-pointer">
+            ⬇️ თამაშის ფაილის ჩამოტვირთვა (.html)
+          </button>
+        </div>
+
+        <!-- პოსტის ტექსტი კოლეგებისა და გვერდისთვის -->
+        <div class="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-2.5">
+          <div class="text-sm font-extrabold text-amber-950">📋 3. მზა ტექსტი შენი გვერდისთვის / მესენჯერისთვის</div>
+          <textarea id="share-post-text" rows="4" readonly="" class="w-full bg-white border border-amber-300 rounded-xl p-3 text-xs sm:text-sm text-slate-800 resize-none">ქართული ასოების ინტერაქციული თამაში (ა, ი, თ, ს, ხ, ო, ე, უ, ძ) პირველკლასელებისთვის! 🎮✨
+4 რეჟიმი: ზედმეტი ასო, ჩასვი ასო, სიტყვის აწყობა და წინადადებები.
+ითამაშეთ ტელეფონში ან კომპიუტერში, შეინახეთ შედეგები და გამომიგზავნეთ „პროფილი → ელფოსტით გაგზავნა“ ღილაკით! 💌</textarea>
+          <div class="flex flex-wrap items-center gap-2">
+            <button id="copy-share-post-btn" type="button" class="tactile-btn bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs px-4 py-2 rounded-xl cursor-pointer">
+              📋 ტექსტის კოპირება
+            </button>
+            <span id="copy-share-post-toast" class="hidden text-xs font-bold text-emerald-700">✓ დაკოპირდა!</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // 1. მონაცემები და ილუსტრაციები
+    // =========================================================================
+    const STORAGE_KEY = 'geo_letters_game_v2';
+    const ALLOWED_LETTERS = ['ა', 'ი', 'თ', 'ს', 'ხ', 'ო', 'ე', 'უ', 'ძ'];
+    const PRAISE_PHRASES = ['ყოჩაღ! 🌟', 'ბრწყინვალეა! 🎉', 'სუპერ! 🚀', 'ძალიან მაგარი ხარ! 🏆'];
+
+    // inline SVG: ელექტრო უთო
+    const IRON_SVG = `
+      <svg viewBox="0 0 110 80" class="w-16 h-14 sm:w-20 sm:h-16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="უთო">
+        <path d="M12 62 L96 62 C98 62, 99 58, 97 54 L86 48 L20 48 C14 48, 10 55, 12 62 Z" fill="#94a3b8" stroke="#334155" stroke-width="2.5"/>
+        <path d="M18 48 C24 26, 44 18, 70 18 L86 18 C92 18, 94 24, 94 32 L90 48 Z" fill="#38bdf8" stroke="#0284c7" stroke-width="2.5"/>
+        <path d="M40 36 C46 28, 58 26, 72 26 C76 26, 78 28, 78 32 L76 36 Z" fill="#f8fafc" stroke="#0284c7" stroke-width="2"/>
+        <circle cx="58" cy="42" r="4" fill="#facc15" stroke="#ca8a04" stroke-width="1.5"/>
+      </svg>
+    `;
+
+    // inline SVG: თუთა (ბუნებრივი მუქი შავ-ბორდოსფერი კენკრა, ღერო და მწვანე ფოთოლი)
+    const MULBERRY_SVG = `
+      <svg viewBox="0 0 110 110" class="w-16 h-16 sm:w-20 sm:h-20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="თუთა">
+        <!-- ღერო -->
+        <path d="M55 12 C56 20, 55 26, 52 34" stroke="#4d7c0f" stroke-width="5" stroke-linecap="round"/>
+        <!-- მწვანე ფოთოლი -->
+        <path d="M54 20 C68 6, 92 10, 94 26 C82 36, 65 34, 54 22 Z" fill="#16a34a" stroke="#166534" stroke-width="2.2" stroke-linejoin="round"/>
+        <path d="M56 21 L84 22" stroke="#166534" stroke-width="1.8" stroke-linecap="round"/>
+        <!-- თუთის წაგრძელებული ნაყოფი (ბუნებრივი მუქი ბორდოსფერ-შავი ტონები) -->
+        <circle cx="52" cy="36" r="8" fill="#2e1024"/>
+        <circle cx="43" cy="43" r="8" fill="#3f142f"/>
+        <circle cx="60" cy="43" r="8" fill="#240b1c"/>
+        <circle cx="51" cy="49" r="8.5" fill="#4c1939"/>
+        <circle cx="41" cy="56" r="8" fill="#240b1c"/>
+        <circle cx="61" cy="56" r="8" fill="#3b122b"/>
+        <circle cx="51" cy="63" r="8.5" fill="#2e1024"/>
+        <circle cx="42" cy="70" r="7.5" fill="#3f142f"/>
+        <circle cx="59" cy="70" r="7.5" fill="#240b1c"/>
+        <circle cx="50" cy="78" r="7.5" fill="#4c1939"/>
+        <circle cx="46" cy="88" r="6.5" fill="#1c0815"/>
+        <circle cx="54" cy="88" r="6.5" fill="#2e1024"/>
+        <circle cx="50" cy="95" r="5.5" fill="#1c0815"/>
+        <!-- ბუნებრივი მსუბუქი ბზინვარება -->
+        <circle cx="49" cy="34" r="1.8" fill="#fbcfe8" opacity="0.55"/>
+        <circle cx="40" cy="41" r="1.8" fill="#fbcfe8" opacity="0.5"/>
+        <circle cx="48" cy="47" r="2" fill="#fbcfe8" opacity="0.55"/>
+        <circle cx="49" cy="61" r="1.8" fill="#fbcfe8" opacity="0.45"/>
+        <circle cx="48" cy="76" r="1.6" fill="#fbcfe8" opacity="0.45"/>
+      </svg>
+    `;
+
+    // inline SVG: ხუთი ელექტრო უთო (ზედა რიგში 3, ქვედა რიგში 2)
+    const FIVE_IRONS_SVG = `
+      <svg viewBox="0 0 180 110" class="w-32 h-20 sm:w-36 sm:h-24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="ხუთი უთო">
+        <defs>
+          <g id="mini-iron">
+            <path d="M4 28 L44 28 C45 28, 46 26, 45 24 L40 22 L8 22 C5 22, 3 25, 4 28 Z" fill="#94a3b8" stroke="#334155" stroke-width="1.4"/>
+            <path d="M7 22 C10 12, 19 8, 32 8 L40 8 C43 8, 44 11, 44 15 L42 22 Z" fill="#38bdf8" stroke="#0284c7" stroke-width="1.5"/>
+            <path d="M18 17 C21 13, 27 12, 34 12 C36 12, 37 13, 37 15 L36 17 Z" fill="#f8fafc" stroke="#0284c7" stroke-width="1.2"/>
+          </g>
+        </defs>
+        <!-- ზედა რიგი: 3 უთო -->
+        <use href="#mini-iron" x="6" y="10"/>
+        <use href="#mini-iron" x="64" y="10"/>
+        <use href="#mini-iron" x="122" y="10"/>
+        <!-- ქვედა რიგი: 2 უთო -->
+        <use href="#mini-iron" x="35" y="58"/>
+        <use href="#mini-iron" x="93" y="58"/>
+      </svg>
+    `;
+
+    // inline SVG: თოხი (გრძელი ხის ტარი და რკინის პირი)
+    const HOE_SVG = `
+      <svg viewBox="0 0 120 100" class="w-16 h-14 sm:w-20 sm:h-16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="თოხი">
+        <!-- ბალახის ზოლი -->
+        <path d="M12 86 Q45 78, 108 86" stroke="#22c55e" stroke-width="6" stroke-linecap="round"/>
+        <!-- გრძელი ხის ტარი -->
+        <line x1="28" y1="30" x2="104" y2="76" stroke="#b45309" stroke-width="8" stroke-linecap="round"/>
+        <line x1="28" y1="30" x2="104" y2="76" stroke="#d97706" stroke-width="3.5" stroke-linecap="round"/>
+        <!-- თოხის რკინის პირი -->
+        <path d="M36 22 L20 34 L34 62 L50 52 Z" fill="#94a3b8" stroke="#334155" stroke-width="2.5" stroke-linejoin="round"/>
+        <path d="M22 36 L34 60" stroke="#e2e8f0" stroke-width="2" stroke-linecap="round"/>
+        <!-- სამაგრი რგოლი -->
+        <circle cx="32" cy="31" r="6" fill="#64748b" stroke="#334155" stroke-width="2"/>
+      </svg>
+    `;
+
+    // inline SVG: ცხენის კუდი (ძუა)
+    const HORSE_TAIL_SVG = `
+      <svg viewBox="0 0 110 110" class="w-16 h-16 sm:w-20 sm:h-20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="ცხენის კუდი - ძუა">
+        <!-- ცხენის გავის მცირე ნაწილი -->
+        <path d="M12 22 C36 10, 62 18, 66 36 C60 44, 48 48, 36 44" fill="#d6b494" stroke="#92400e" stroke-width="2" stroke-linecap="round"/>
+        <!-- კუდის ძირითადი ტალღოვანი თმა -->
+        <path d="M56 26 C80 28, 92 48, 86 80 C82 94, 72 100, 62 102 C68 88, 68 72, 62 56 C56 42, 48 34, 56 26 Z" fill="#7c2d12" stroke="#431407" stroke-width="2" stroke-linejoin="round"/>
+        <!-- კუდის ღერები / ტექსტურა -->
+        <path d="M58 28 C74 34, 80 54, 76 86" stroke="#b45309" stroke-width="2.2" stroke-linecap="round"/>
+        <path d="M62 30 C78 38, 85 58, 79 92" stroke="#431407" stroke-width="2" stroke-linecap="round"/>
+        <path d="M54 34 C66 44, 70 64, 65 96" stroke="#9a3412" stroke-width="2" stroke-linecap="round"/>
+        <path d="M64 38 C74 48, 76 66, 71 98" stroke="#c2410c" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+    `;
+
+    // რეჟიმი 1: ზედმეტი ასო
+    const ODD_ITEMS = [
+      { id: 'odd-1', options: ['ა', 'თ', 'მ', 'ო'], odd: 'მ', hint: 'რომელი ასო არ შედის ნასწავლ 9 ასოში (ა, ი, თ, ს, ხ, ო, ე, უ, ძ)?', reason: 'ასო „მ“ არ შედის ნასწავლ 9 ასოში.' },
+      { id: 'odd-2', options: ['ს', 'ხ', 'უ', 'ლ'], odd: 'ლ', hint: 'დააკვირდი 9 ნასწავლ ასოს ზედა ზოლში.', reason: 'ასო „ლ“ ჯერ არ გვისწავლია.' },
+      { id: 'odd-3', options: ['ე', 'ი', 'ო', 'გ'], odd: 'გ', hint: 'იპოვე ასო, რომელიც ზედა დაფაზე არ არის.', reason: 'ასო „გ“ ზედმეტია.' },
+      { id: 'odd-4', options: ['ა', 'ბ', 'ი', 'ს'], odd: 'ბ', hint: 'ნასწავლი ასოებია: ა, ი, თ, ს, ხ, ო, ე, უ, ძ.', reason: 'ასო „ბ“ არ შედის ნასწავლ 9 ასოში.' },
+      { id: 'odd-5', options: ['თ', 'ხ', 'ე', 'კ'], odd: 'კ', hint: 'რომელი ასოა უცხო ჩვენი დაფისთვის?', reason: 'ასო „კ“ ჯერ არ გვისწავლია.' },
+      { id: 'odd-6', options: ['ო', 'უ', 'რ', 'ძ'], odd: 'რ', hint: 'შეადარე ზედა ზოლის ასოებს.', reason: 'ასო „რ“ არ შედის ნასწავლ 9 ასოში.' }
+    ];
+
+    // რეჟიმი 2: ჩასვი ასო (უნიკალური სიტყვები, არ მეორდება მე-3 რეჟიმში)
+    const MISSING_WORD_BANK = [
+      { key: 'უთო', emoji: IRON_SVG, clue: 'ნივთი, რითაც ტანსაცმელს ვასწორებთ', blanks: [1] },
+      { key: 'ხე', emoji: '🌳', clue: 'მაღალი მცენარე ფოთლებით', blanks: [1] },
+      { key: 'თოხი', emoji: HOE_SVG, clue: 'ბაღის დასამუშავებელი იარაღი', blanks: [1] },
+      { key: 'თხა', emoji: '🐐', clue: 'რქიანი შინაური ცხოველი', blanks: [1] },
+      { key: 'საათი', emoji: '⏰', clue: 'გვიჩვენებს დროს', blanks: [1, 3] },
+      { key: 'ძუა', emoji: HORSE_TAIL_SVG, clue: 'ცხენის კუდი', blanks: [0] }
+    ];
+
+    // რეჟიმი 3: სიტყვის აწყობა (სრულიად განსხვავებული სიტყვები)
+    const BUILD_WORD_BANK = [
+      { key: 'თუთა', emoji: MULBERRY_SVG, clue: 'ტკბილი კენკრა ხეზე' },
+      { key: 'ძიძა', emoji: '👩‍🍼', clue: 'ვინც ბავშვს უვლის' },
+      { key: 'სიძე', emoji: '🤵', clue: 'ქალიშვილის ან დის ქმარი' },
+      { key: 'თათი', emoji: '🐾', clue: 'ცხოველის ფეხი' },
+      { key: 'ოთახი', emoji: '🏠', clue: 'სახლის ნაწილი' },
+      { key: 'თასი', emoji: '🏆', clue: 'ღრმა ჭურჭელი ან ჯილდო' }
+    ];
+
+    const MISSING_ITEMS = MISSING_WORD_BANK.map((w, i) => {
+      const chars = Array.from(w.key);
+      return {
+        id: `miss-${i + 1}`,
+        emoji: w.emoji,
+        clue: w.clue,
+        pattern: chars.map((ch, idx) => (w.blanks.includes(idx) ? null : ch)),
+        answer: w.key,
+        hint: `სრული სიტყვა იწყება ასო „${chars[0]}“-ზე.`
+      };
+    });
+
+    const BUILD_ITEMS = BUILD_WORD_BANK.map((w, i) => {
+      const chars = Array.from(w.key);
+      return {
+        id: `build-${i + 1}`,
+        emoji: w.emoji,
+        clue: `${w.clue} (${chars.length} ასო)`,
+        target: w.key,
+        hint: `იწყება „${chars[0]}“-ზე და მთავრდება „${chars[chars.length - 1]}“-ზე.`
+      };
+    });
+
+    // რეჟიმი 4: შემცირებული და მთავარი წინადადებების ნაკრები
+    const SENTENCE_ITEMS = [
+      { id: 'sent-1', emoji: MULBERRY_SVG, target: ['ეს', 'თუთაა.'] },
+      { id: 'sent-2', emoji: IRON_SVG, target: ['ის', 'უთოა.'] },
+      { id: 'sent-3', emoji: FIVE_IRONS_SVG, target: ['აი', 'ხუთი', 'უთო.'] },
+      { id: 'sent-4', emoji: '✋', target: ['აი', 'ხუთი', 'თითი.'] },
+      { id: 'sent-5', emoji: '🌳', target: ['ეს', 'ხეა.'] },
+      { id: 'sent-6', emoji: HOE_SVG, target: ['აი', 'თოხი.'] },
+      { id: 'sent-7', emoji: '🐐', target: ['აი', 'თხა.'] },
+      { id: 'sent-8', emoji: '🪵⏰', target: ['აი', 'ხის', 'საათი.'] },
+      { id: 'sent-9', emoji: HORSE_TAIL_SVG, target: ['ხუთი', 'ძუა.'] },
+      { id: 'sent-10', emoji: '👩‍🍼', target: ['ხუთი', 'ძიძა.'] }
+    ];
+
+    const MODE_META = [
+      { key: 'odd', id: 'tab-odd', prefix: 'odd-', total: ODD_ITEMS.length, label: 'ზედმეტი ასო' },
+      { key: 'missing', id: 'tab-missing', prefix: 'miss-', total: MISSING_ITEMS.length, label: 'ჩასვი ასო' },
+      { key: 'build', id: 'tab-build', prefix: 'build-', total: BUILD_ITEMS.length, label: 'სიტყვის აწყობა' },
+      { key: 'sentence', id: 'tab-sentence', prefix: 'sent-', total: SENTENCE_ITEMS.length, label: 'წინადადებები' }
+    ];
+
+    const TOTAL_TASKS = ODD_ITEMS.length + MISSING_ITEMS.length + BUILD_ITEMS.length + SENTENCE_ITEMS.length;
+
+    // =========================================================================
+    // 2. მდგომარეობა და Local Storage
+    // =========================================================================
+    function createEmptyMissingInputs() {
+      const obj = {};
+      MISSING_ITEMS.forEach((item) => {
+        obj[item.id] = {};
+        item.pattern.forEach((ch, idx) => { if (ch === null) obj[item.id][idx] = ''; });
+      });
+      return obj;
+    }
+
+    function createEmptyProgress() {
+      return {
+        stars: 0,
+        completedIds: [],
+        correctAttempts: 0,
+        wrongAttempts: 0,
+        oddIndex: 0,
+        oddSelections: {},
+        oddFeedback: null,
+        missingIndex: 0,
+        missingInputs: createEmptyMissingInputs(),
+        activeMissingSlot: { itemId: MISSING_ITEMS[0].id, slotIndex: MISSING_ITEMS[0].pattern.findIndex((c) => c === null) },
+        missingFeedback: { type: 'neutral', text: 'დააჭირე გამოტოვებულ უჯრას და ჩასვი ასო.' },
+        buildIndex: 0,
+        builtLetters: [],
+        buildFeedback: { type: 'neutral', text: 'აირჩიე ასოები დაფაზე ან კლავიატურით და ააწყვე სიტყვა.' },
+        sentenceIndex: 0,
+        sentencePicked: [],
+        sentenceFeedback: { type: 'neutral', text: 'დააჭირე სიტყვებს სწორი თანმიმდევრობით და ააწყვე წინადადება.' }
+      };
+    }
+
+    const appState = {
+      students: [],
+      activeStudentId: null,
+      demoMode: false,
+      demoProgress: createEmptyProgress(),
+      activeLetter: 'ა',
+      activeMode: 'odd',
+      soundEnabled: true,
+      teacherEmail: ''
+    };
+
+    // =========================================================================
+    // 2.1. სასიამოვნო ინტერაქციული ხმები (Web Audio API)
+    // =========================================================================
+    let audioCtx = null;
+    let bannerTimer = null;
+    let autoSwitchTimer = null;
+    let confirmCallback = null;
+
+    function getAudioCtx() {
+      if (!appState.soundEnabled) return null;
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) return null;
+      if (!audioCtx) audioCtx = new AudioContextClass();
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      return audioCtx;
+    }
+
+    function playTone(freq, duration, type = 'sine', volume = 0.08, delay = 0) {
+      const ctx = getAudioCtx();
+      if (!ctx) return;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const start = ctx.currentTime + delay;
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(volume, start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + duration + 0.02);
+    }
+
+    function playClickSound() {
+      playTone(540, 0.065, 'sine', 0.06);
+    }
+
+    function playSuccessSound() {
+      playTone(523.25, 0.14, 'triangle', 0.09, 0.00); // C5
+      playTone(659.25, 0.16, 'triangle', 0.09, 0.09); // E5
+      playTone(783.99, 0.24, 'triangle', 0.10, 0.18); // G5
+    }
+
+    function playErrorSound() {
+      playTone(260, 0.16, 'sine', 0.07, 0.00);
+      playTone(205, 0.22, 'sine', 0.07, 0.11);
+    }
+
+    function playFanfareSound() {
+      playTone(523.25, 0.14, 'triangle', 0.09, 0.00); // C5
+      playTone(659.25, 0.14, 'triangle', 0.09, 0.10); // E5
+      playTone(783.99, 0.14, 'triangle', 0.09, 0.20); // G5
+      playTone(1046.50, 0.42, 'triangle', 0.11, 0.30); // C6
+    }
+
+    function updateSoundButton() {
+      const btn = document.getElementById('sound-toggle-btn');
+      if (!btn) return;
+      btn.textContent = appState.soundEnabled ? '🔊' : '🔇';
+      btn.className = appState.soundEnabled
+        ? 'tactile-btn bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 font-bold text-sm px-3 py-2.5 rounded-2xl cursor-pointer text-center'
+        : 'tactile-btn bg-slate-100 hover:bg-slate-200 text-slate-500 border border-slate-200 font-bold text-sm px-3 py-2.5 rounded-2xl cursor-pointer text-center';
+    }
+
+    function loadStorage() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed.students)) {
+          appState.students = parsed.students;
+        }
+        if (parsed.activeStudentId && appState.students.some((s) => s.id === parsed.activeStudentId)) {
+          appState.activeStudentId = parsed.activeStudentId;
+        }
+        if (typeof parsed.teacherEmail === 'string') {
+          appState.teacherEmail = parsed.teacherEmail;
+        }
+      } catch (e) {}
+    }
+
+    function saveStorage() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+          students: appState.students,
+          activeStudentId: appState.activeStudentId,
+          teacherEmail: appState.teacherEmail || ''
+        }));
+      } catch (e) {}
+    }
+
+    function getActiveStudent() {
+      if (appState.demoMode || !appState.activeStudentId) return null;
+      return appState.students.find((s) => s.id === appState.activeStudentId) || null;
+    }
+
+    function hasActivePlayer() {
+      return appState.demoMode || Boolean(getActiveStudent());
+    }
+
+    function getCurrentProgress() {
+      const stu = getActiveStudent();
+      return stu ? stu.progress : appState.demoProgress;
+    }
+
+    function showPlayerWarning(msg) {
+      const toast = document.getElementById('player-warning-toast');
+      const textEl = document.getElementById('player-warning-text');
+      if (msg && textEl) textEl.textContent = msg;
+      if (toast) toast.classList.remove('hidden');
+    }
+
+    function hidePlayerWarning() {
+      const toast = document.getElementById('player-warning-toast');
+      if (toast) toast.classList.add('hidden');
+    }
+
+    function calcSuccessPercent(prog) {
+      const total = (prog.correctAttempts || 0) + (prog.wrongAttempts || 0);
+      if (total === 0) return 0;
+      return Math.round(((prog.correctAttempts || 0) / total) * 100);
+    }
+
+    function countModeDone(prog, prefix) {
+      return (prog.completedIds || []).filter((id) => id.startsWith(prefix)).length;
+    }
+
+    function isModeComplete(prog, modeKey) {
+      const meta = MODE_META.find((m) => m.key === modeKey);
+      if (!meta) return false;
+      return countModeDone(prog, meta.prefix) >= meta.total;
+    }
+
+    function showCelebrationBanner(text) {
+      const banner = document.getElementById('celebration-banner');
+      const textEl = document.getElementById('celebration-banner-text');
+      if (!banner || !textEl) return;
+      textEl.textContent = text;
+      banner.classList.remove('hidden');
+      if (bannerTimer) clearTimeout(bannerTimer);
+      bannerTimer = setTimeout(() => {
+        banner.classList.add('hidden');
+      }, 2200);
+    }
+
+    function triggerMiniConfetti() {
+      const layer = document.getElementById('mini-confetti-layer');
+      if (!layer) return;
+      const icons = ['⭐', '🎉', '✨', '🌟', '🎊'];
+      for (let i = 0; i < 16; i++) {
+        const el = document.createElement('div');
+        el.className = 'mini-confetti';
+        el.textContent = icons[i % icons.length];
+        el.style.left = `${40 + Math.random() * 20}%`;
+        el.style.top = '45%';
+        const angle = Math.random() * Math.PI * 2;
+        const dist = 90 + Math.random() * 140;
+        el.style.setProperty('--tx', `${Math.cos(angle) * dist}px`);
+        el.style.setProperty('--ty', `${Math.sin(angle) * dist}px`);
+        layer.appendChild(el);
+        setTimeout(() => el.remove(), 950);
+      }
+    }
+
+    function renderFeedbackHtml(fb, fallbackText) {
+      if (!fb || fb.type === 'neutral' || !fb.text) return '';
+      let cls = 'feedback-banner-warning';
+      let icon = '⚠️';
+      if (fb.type === 'success') {
+        cls = 'feedback-banner-correct';
+        icon = '✅';
+      } else if (fb.type === 'error') {
+        cls = 'feedback-banner-wrong';
+        icon = '❌';
+      }
+      return `
+        <div class="rounded-2xl px-4 py-3.5 text-base font-extrabold text-center mb-4 flex items-center justify-center gap-2.5 shadow-sm ${cls}" role="status" aria-live="polite">
+          <span class="text-xl shrink-0" aria-hidden="true">${icon}</span>
+          <span>${escapeHtml(fb.text)}</span>
+        </div>
+      `;
+    }
+
+    function getFirstIncompleteIndex(prog, modeKey) {
+      const items = modeKey === 'odd'
+        ? ODD_ITEMS
+        : modeKey === 'missing'
+        ? MISSING_ITEMS
+        : modeKey === 'build'
+        ? BUILD_ITEMS
+        : SENTENCE_ITEMS;
+      const idx = items.findIndex((it) => !prog.completedIds.includes(it.id));
+      return idx >= 0 ? idx : 0;
+    }
+
+    function handleModeCompletionCheck(justCompletedModeKey) {
+      const prog = getCurrentProgress();
+      if (!isModeComplete(prog, justCompletedModeKey)) return;
+
+      // მკაცრი თანმიმდევრობა: 1 -> 2 -> 3 -> 4 -> რეიტინგი
+      const currentOrderIdx = MODE_META.findIndex((m) => m.key === justCompletedModeKey);
+      const nextMode = currentOrderIdx >= 0 && currentOrderIdx < MODE_META.length - 1
+        ? MODE_META[currentOrderIdx + 1]
+        : null;
+
+      if (autoSwitchTimer) clearTimeout(autoSwitchTimer);
+
+      if (nextMode) {
+        playFanfareSound();
+        showCelebrationBanner(`🎉 ყოჩაღ! რეჟიმი დასრულებულია! გადავდივართ „${nextMode.label}“-ზე...`);
+        autoSwitchTimer = setTimeout(() => {
+          const p = getCurrentProgress();
+          const targetIdx = getFirstIncompleteIndex(p, nextMode.key);
+          if (nextMode.key === 'odd') {
+            p.oddIndex = targetIdx;
+            p.oddFeedback = null;
+          } else if (nextMode.key === 'missing') {
+            p.missingIndex = targetIdx;
+            const nextItem = MISSING_ITEMS[targetIdx];
+            p.activeMissingSlot = { itemId: nextItem.id, slotIndex: nextItem.pattern.findIndex((c) => c === null) };
+            p.missingFeedback = { type: 'neutral', text: 'დააჭირე გამოტოვებულ უჯრას და ჩასვი ასო.' };
+          } else if (nextMode.key === 'build') {
+            p.buildIndex = targetIdx;
+            p.builtLetters = [];
+            p.buildFeedback = { type: 'neutral', text: 'აირჩიე ასოები დაფაზე ან კლავიატურით და ააწყვე სიტყვა.' };
+          } else if (nextMode.key === 'sentence') {
+            p.sentenceIndex = targetIdx;
+            p.sentencePicked = [];
+            p.sentenceFeedback = { type: 'neutral', text: 'დააჭირე სიტყვებს სწორი თანმიმდევრობით და ააწყვე წინადადება.' };
+          }
+          setMode(nextMode.key);
+        }, 1500);
+      } else {
+        playFanfareSound();
+        showCelebrationBanner('🏆 გილოცავ! ყველა 4 რეჟიმი დასრულებულია! იხსნება საერთო რეიტინგი...');
+        autoSwitchTimer = setTimeout(() => {
+          openLeaderboardModal();
+        }, 1500);
+      }
+    }
+
+    function recordAttempt(itemId, isCorrect, modeKey) {
+      const prog = getCurrentProgress();
+      const wasModeDone = modeKey ? isModeComplete(prog, modeKey) : false;
+
+      if (isCorrect) {
+        prog.correctAttempts = (prog.correctAttempts || 0) + 1;
+        if (!prog.completedIds.includes(itemId)) {
+          prog.completedIds.push(itemId);
+          prog.stars = (prog.stars || 0) + 1;
+        }
+        const phrase = PRAISE_PHRASES[Math.floor(Math.random() * PRAISE_PHRASES.length)];
+        showCelebrationBanner(`${phrase} (+1 ⭐)`);
+        triggerMiniConfetti();
+        playSuccessSound();
+      } else {
+        prog.wrongAttempts = (prog.wrongAttempts || 0) + 1;
+        playErrorSound();
+      }
+
+      if (!appState.demoMode && getActiveStudent()) saveStorage();
+      updateTopUI();
+      renderStudentsList();
+      updateModeTabs();
+
+      if (isCorrect && modeKey && !wasModeDone && isModeComplete(prog, modeKey)) {
+        handleModeCompletionCheck(modeKey);
+      }
+    }
+
+    function escapeHtml(text) {
+      return String(text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+    }
+
+    function getShuffledWords(item) {
+      const arr = item.target.map((word, idx) => ({ word, idx }));
+      if (arr.length <= 1) return arr;
+      const copy = [...arr];
+      const seed = item.id.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+      for (let i = copy.length - 1; i > 0; i--) {
+        const j = (seed + i * 7) % (i + 1);
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+      }
+      if (copy.every((c, i) => c.word === item.target[i])) copy.reverse();
+      return copy;
+    }
+
+    // =========================================================================
+    // 3. მარცხენა პანელი, ზედა ზოლი და რეჟიმების ღილაკები
+    // =========================================================================
+    function renderStudentsList() {
+      document.getElementById('students-count-badge').textContent = `${appState.students.length} მოსწავლე`;
+
+      const demoBtn = document.getElementById('demo-mode-btn');
+      const demoInd = document.getElementById('demo-mode-indicator');
+      if (appState.demoMode) {
+        demoBtn.className = 'tactile-btn w-full mb-3 rounded-xl border-2 border-amber-400 bg-amber-50 text-amber-950 p-2.5 text-left flex items-center justify-between gap-2 cursor-pointer';
+        demoInd.className = 'text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-500 text-white shrink-0';
+        demoInd.textContent = 'ჩართულია';
+      } else {
+        demoBtn.className = 'tactile-btn w-full mb-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-amber-50 text-slate-700 p-2.5 text-left flex items-center justify-between gap-2 cursor-pointer';
+        demoInd.className = 'text-[11px] font-bold px-2.5 py-1 rounded-full bg-slate-200 text-slate-600 shrink-0';
+        demoInd.textContent = 'ჩართვა';
+      }
+
+      const listEl = document.getElementById('students-list');
+      if (appState.students.length === 0) {
+        listEl.innerHTML = `
+          <div class="bg-slate-50 border border-dashed border-slate-300 rounded-xl p-4 text-center text-xs text-slate-500">
+            სია ცარიელია.<br/>დაამატეთ მოსწავლე ან ჩართეთ <strong>მასწავლებლის საცდელი რეჟიმი</strong>.
+          </div>
+        `;
+        return;
+      }
+
+      listEl.innerHTML = '';
+      appState.students.forEach((student) => {
+        const isActive = !appState.demoMode && appState.activeStudentId === student.id;
+        const card = document.createElement('div');
+        card.className = `rounded-xl border p-3 transition-all ${
+          isActive
+            ? 'bg-indigo-50 border-indigo-500 ring-2 ring-indigo-100'
+            : 'bg-white border-slate-200 hover:border-indigo-300'
+        }`;
+
+        const selectBtn = document.createElement('button');
+        selectBtn.type = 'button';
+        selectBtn.className = 'w-full text-left flex items-center justify-between gap-2 cursor-pointer';
+        selectBtn.innerHTML = `
+          <div class="min-w-0">
+            <div class="text-sm font-extrabold text-slate-900 truncate flex items-center gap-1.5">
+              ${isActive ? '<span class="w-2.5 h-2.5 rounded-full bg-indigo-600 shrink-0"></span>' : ''}
+              <span class="truncate">${escapeHtml(student.firstName)} ${escapeHtml(student.lastName)}</span>
+            </div>
+            <div class="text-xs text-slate-500 font-semibold mt-0.5">
+              ${student.progress.completedIds.length}/${TOTAL_TASKS} • წარმატება: ${calcSuccessPercent(student.progress)}%
+            </div>
+          </div>
+          <span class="shrink-0 bg-amber-100 text-amber-900 border border-amber-200 text-xs font-extrabold px-2 py-0.5 rounded-lg">
+            ⭐ ${student.progress.stars}
+          </span>
+        `;
+        selectBtn.addEventListener('click', () => {
+          appState.demoMode = false;
+          appState.activeStudentId = student.id;
+          hidePlayerWarning();
+          saveStorage();
+          renderStudentsList();
+          updateTopUI();
+          updateModeTabs();
+          renderExercise();
+        });
+
+        const actions = document.createElement('div');
+        actions.className = 'grid grid-cols-3 gap-1.5 mt-2.5 pt-2 border-t border-slate-200/80';
+
+        const profBtn = document.createElement('button');
+        profBtn.type = 'button';
+        profBtn.className = 'tactile-btn bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 text-xs font-bold py-1 rounded-lg cursor-pointer';
+        profBtn.textContent = 'პროფილი';
+        profBtn.addEventListener('click', () => openProfileModal(student.id));
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'tactile-btn bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-xs font-bold py-1 rounded-lg cursor-pointer';
+        editBtn.textContent = 'რედაქტ.';
+        editBtn.addEventListener('click', () => openEditModal(student.id));
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'tactile-btn bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 text-xs font-bold py-1 rounded-lg cursor-pointer';
+        delBtn.textContent = 'წაშლა';
+        delBtn.addEventListener('click', () => {
+          openConfirmModal(
+            'მოსწავლის წაშლა',
+            `ნამდვილად გსურთ მოსწავლის „${student.firstName} ${student.lastName}“ წაშლა? მისი შედეგები წაიშლება.`,
+            () => {
+              appState.students = appState.students.filter((s) => s.id !== student.id);
+              if (appState.activeStudentId === student.id) appState.activeStudentId = null;
+              saveStorage();
+              renderStudentsList();
+              updateTopUI();
+              updateModeTabs();
+              renderExercise();
+            }
+          );
+        });
+
+        actions.append(profBtn, editBtn, delBtn);
+        card.append(selectBtn, actions);
+        listEl.appendChild(card);
+      });
+    }
+
+    function updateTopUI() {
+      const prog = getCurrentProgress();
+      const stu = getActiveStudent();
+      const scoreVal = String(hasActivePlayer() ? prog.stars : 0);
+
+      document.getElementById('stars-count').textContent = scoreVal;
+      const mobileScoreEl = document.getElementById('stars-count-mobile');
+      if (mobileScoreEl) mobileScoreEl.textContent = scoreVal;
+      document.getElementById('completed-count').textContent = `${hasActivePlayer() ? prog.completedIds.length : 0} / ${TOTAL_TASKS}`;
+      const pct = hasActivePlayer() ? Math.round((prog.completedIds.length / TOTAL_TASKS) * 100) : 0;
+      document.getElementById('progress-bar').style.width = `${pct}%`;
+
+      const banner = document.getElementById('active-player-banner');
+      if (appState.demoMode) {
+        banner.className = 'mt-3.5 rounded-xl border border-amber-300 bg-amber-50 text-amber-950 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm font-bold';
+        banner.innerHTML = `
+          <span>🧪 მასწავლებლის საცდელი რეჟიმი — რეიტინგში არ მონაწილეობს</span>
+          <span>სწორი: ${prog.correctAttempts} • არასწორი: ${prog.wrongAttempts}</span>
+        `;
+      } else if (stu) {
+        banner.className = 'mt-3.5 rounded-xl border border-indigo-200 bg-indigo-50 text-indigo-950 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm font-bold';
+        banner.innerHTML = `
+          <span>👤 აქტიური მოსწავლე: <strong>${escapeHtml(stu.firstName)} ${escapeHtml(stu.lastName)}</strong></span>
+          <span>სწორი: ${prog.correctAttempts} • არასწორი: ${prog.wrongAttempts} • წარმატება: ${calcSuccessPercent(prog)}%</span>
+        `;
+      } else {
+        banner.className = 'mt-3.5 rounded-xl border border-rose-200 bg-rose-50 text-rose-900 px-3.5 py-2 text-xs sm:text-sm font-bold';
+        banner.textContent = '⚠️ გთხოვთ, აირჩიოთ ან დაამატოთ მოსწავლე (ან ჩართოთ მასწავლებლის საცდელი რეჟიმი)';
+      }
+    }
+
+    function renderLetterBoard() {
+      const grid = document.getElementById('letter-reference-grid');
+      grid.innerHTML = '';
+      ALLOWED_LETTERS.forEach((letter) => {
+        const selected = appState.activeLetter === letter;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `tactile-btn rounded-xl py-2.5 text-2xl font-extrabold border cursor-pointer ${
+          selected
+            ? 'bg-indigo-600 text-white border-indigo-600'
+            : 'bg-slate-50 hover:bg-indigo-50 text-slate-900 border-slate-200'
+        }`;
+        btn.textContent = letter;
+        btn.addEventListener('click', () => {
+          playClickSound();
+          appState.activeLetter = letter;
+          renderLetterBoard();
+          if (appState.activeMode === 'build') {
+            addLetterToBuild(letter);
+          } else if (appState.activeMode === 'missing') {
+            fillMissing(MISSING_ITEMS[getCurrentProgress().missingIndex || 0], letter);
+          }
+        });
+        grid.appendChild(btn);
+      });
+    }
+
+    function updateModeTabs() {
+      const prog = getCurrentProgress();
+      const activePlayer = hasActivePlayer();
+
+      MODE_META.forEach((cfg) => {
+        const el = document.getElementById(cfg.id);
+        const statusEl = el.querySelector('.tab-status');
+        const labelDiv = el.firstElementChild;
+        const done = activePlayer && isModeComplete(prog, cfg.key);
+        const isCurrent = cfg.key === appState.activeMode;
+
+        if (done) {
+          statusEl.textContent = '✓';
+          statusEl.className = 'tab-status inline-flex items-center justify-center w-5 h-5 rounded-full bg-white text-emerald-700 font-extrabold text-xs';
+          el.className = isCurrent
+            ? 'tactile-btn mode-tab bg-emerald-600 text-white border-emerald-700 ring-2 ring-emerald-200 rounded-xl p-3.5 text-left cursor-pointer border'
+            : 'tactile-btn mode-tab bg-emerald-500 hover:bg-emerald-600 text-white border-emerald-600 rounded-xl p-3.5 text-left cursor-pointer border';
+          labelDiv.className = 'text-[11px] font-bold uppercase opacity-95 flex items-center justify-between';
+        } else {
+          statusEl.textContent = activePlayer ? `${countModeDone(prog, cfg.prefix)}/${cfg.total}` : '';
+          statusEl.className = 'tab-status text-[10px] font-extrabold opacity-80';
+          if (isCurrent) {
+            el.className = 'tactile-btn mode-tab bg-indigo-600 text-white border-indigo-600 rounded-xl p-3.5 text-left cursor-pointer border';
+            labelDiv.className = 'text-[11px] font-bold uppercase opacity-80 flex items-center justify-between';
+          } else {
+            el.className = 'tactile-btn mode-tab bg-white text-slate-800 border-slate-200 hover:border-indigo-300 rounded-xl p-3.5 text-left cursor-pointer border';
+            labelDiv.className = 'text-[11px] font-bold uppercase text-indigo-600 flex items-center justify-between';
+          }
+        }
+      });
+    }
+
+    function setMode(mode) {
+      appState.activeMode = mode;
+      updateModeTabs();
+      renderExercise();
+    }
+
+    // =========================================================================
+    // 4. რეჟიმი 1: ზედმეტი ასო
+    // =========================================================================
+    function renderOddMode(container) {
+      const prog = getCurrentProgress();
+      const idx = prog.oddIndex || 0;
+      const item = ODD_ITEMS[idx] || ODD_ITEMS[0];
+      const selected = prog.oddSelections[item.id] || null;
+      const done = prog.completedIds.includes(item.id);
+      const fbType = prog.oddFeedback ? prog.oddFeedback.type : 'neutral';
+
+      container.innerHTML = `
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-5">
+          <div>
+            <span class="inline-block bg-indigo-50 text-indigo-800 text-xs font-bold px-3 py-1 rounded-full mb-1.5">
+              ${idx + 1} / ${ODD_ITEMS.length}
+            </span>
+            <h2 class="text-xl font-extrabold text-slate-900">🔍 ზედმეტი ასო? ❓</h2>
+          </div>
+          ${done ? '<span class="text-xs font-bold bg-emerald-100 text-emerald-800 px-3 py-1 rounded-full self-start">✅ ⭐ +1</span>' : ''}
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5" id="odd-options-grid"></div>
+
+        <div id="odd-feedback">${renderFeedbackHtml(prog.oddFeedback, '👀 ❓ 👉 ✅')}</div>
+
+        <div class="flex flex-wrap items-center justify-center gap-2.5">
+          <button id="odd-check-btn" type="button" class="tactile-btn bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-sm sm:text-base px-6 py-3 rounded-2xl shadow-sm cursor-pointer">✅ შემოწმება</button>
+          <button id="odd-next-btn" type="button" class="tactile-btn bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm sm:text-base px-6 py-3 rounded-2xl shadow-sm cursor-pointer">➡️ შემდეგი</button>
+          <button id="odd-hint-btn" type="button" class="tactile-btn bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold text-sm px-4 py-2.5 rounded-xl cursor-pointer">💡 მინიშნება</button>
+          <button id="odd-clear-btn" type="button" class="tactile-btn bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm px-4 py-2.5 rounded-xl cursor-pointer">🧹 გასუფთავება</button>
+        </div>
+      `;
+
+      const grid = document.getElementById('odd-options-grid');
+      item.options.forEach((opt) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        const isSel = selected === opt;
+        let stateClass = isSel
+          ? 'bg-indigo-600 text-white border-indigo-600'
+          : 'bg-white hover:bg-indigo-50 text-slate-900 border-slate-200';
+        if (isSel && fbType === 'success') stateClass = 'tile-correct border-2';
+        else if (isSel && fbType === 'error') stateClass = 'tile-wrong border-2';
+
+        btn.className = `tactile-btn rounded-xl py-5 text-4xl font-extrabold border cursor-pointer ${stateClass}`;
+        btn.textContent = opt;
+        btn.addEventListener('click', () => {
+          playClickSound();
+          prog.oddSelections[item.id] = opt;
+          prog.oddFeedback = { type: 'neutral', text: `👉 „${opt}“  ➡️  ✅` };
+          renderExercise();
+        });
+        grid.appendChild(btn);
+      });
+
+      document.getElementById('odd-check-btn').addEventListener('click', () => checkOdd(item));
+      document.getElementById('odd-hint-btn').addEventListener('click', () => {
+        prog.oddFeedback = { type: 'warning', text: `💡 ზედა ზოლში არ არის! ⬆️` };
+        renderExercise();
+      });
+      document.getElementById('odd-clear-btn').addEventListener('click', () => {
+        delete prog.oddSelections[item.id];
+        prog.oddFeedback = { type: 'neutral', text: '🧹 ✨' };
+        renderExercise();
+      });
+      document.getElementById('odd-next-btn').addEventListener('click', () => {
+        prog.oddIndex = (idx + 1) % ODD_ITEMS.length;
+        prog.oddFeedback = null;
+        if (!appState.demoMode && getActiveStudent()) saveStorage();
+        renderExercise();
+      });
+    }
+
+    function checkOdd(item) {
+      if (!hasActivePlayer()) { showPlayerWarning(); return; }
+      const prog = getCurrentProgress();
+      const picked = prog.oddSelections[item.id];
+      if (!picked) {
+        prog.oddFeedback = { type: 'warning', text: '👆 აირჩიე ასო!' };
+        renderExercise();
+        return;
+      }
+      if (picked === item.odd) {
+        const phrase = PRAISE_PHRASES[Math.floor(Math.random() * PRAISE_PHRASES.length)];
+        prog.oddFeedback = { type: 'success', text: `${phrase} (+1 ⭐)` };
+        recordAttempt(item.id, true, 'odd');
+      } else {
+        prog.oddFeedback = { type: 'error', text: '❌ სცადე კიდევ! 💪' };
+        recordAttempt(item.id, false, 'odd');
+      }
+      if (!appState.demoMode && getActiveStudent()) saveStorage();
+      renderExercise();
+    }
+
+    // =========================================================================
+    // 5. რეჟიმი 2: ჩასვი ასო
+    // =========================================================================
+    function renderMissingMode(container) {
+      const prog = getCurrentProgress();
+      const idx = prog.missingIndex || 0;
+      const item = MISSING_ITEMS[idx] || MISSING_ITEMS[0];
+      if (!prog.missingInputs[item.id]) {
+        prog.missingInputs[item.id] = {};
+        item.pattern.forEach((c, i) => { if (c === null) prog.missingInputs[item.id][i] = ''; });
+      }
+      const map = prog.missingInputs[item.id];
+      const done = prog.completedIds.includes(item.id);
+      const fbType = prog.missingFeedback ? prog.missingFeedback.type : 'neutral';
+
+      container.innerHTML = `
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-5">
+          <div>
+            <span class="inline-block bg-amber-50 text-amber-900 text-xs font-bold px-3 py-1 rounded-full mb-1.5">
+              ${idx + 1} / ${MISSING_ITEMS.length}
+            </span>
+            <h2 class="text-xl font-extrabold text-slate-900">🧩 ჩასვი ასო 👇</h2>
+          </div>
+          ${done ? '<span class="text-xs font-bold bg-emerald-100 text-emerald-800 px-3 py-1 rounded-full self-start">✅ ⭐ +1</span>' : ''}
+        </div>
+
+        <div class="bg-slate-50 border border-slate-200 rounded-2xl p-4 mb-4 flex flex-col sm:flex-row items-center justify-center gap-4">
+          <div class="min-w-[96px] h-24 sm:min-w-[112px] sm:h-24 px-3 rounded-2xl bg-white border border-slate-200 text-5xl sm:text-6xl flex items-center justify-center shrink-0 shadow-sm">${item.emoji}</div>
+          <div id="missing-slots-row" class="flex flex-wrap items-center justify-center gap-2.5"></div>
+        </div>
+
+        <div id="miss-feedback">${renderFeedbackHtml(prog.missingFeedback, '👇 🔤 ➡️ _')}</div>
+
+        <div class="flex flex-wrap items-center justify-center gap-2.5 mb-4">
+          <button id="miss-check-btn" type="button" class="tactile-btn bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-sm sm:text-base px-6 py-3 rounded-2xl shadow-sm cursor-pointer">✅ შემოწმება</button>
+          <button id="miss-next-btn" type="button" class="tactile-btn bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm sm:text-base px-6 py-3 rounded-2xl shadow-sm cursor-pointer">➡️ შემდეგი</button>
+          <button id="miss-hint-btn" type="button" class="tactile-btn bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold text-sm px-4 py-2.5 rounded-xl cursor-pointer">💡 მინიშნება</button>
+          <button id="miss-clear-btn" type="button" class="tactile-btn bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm px-4 py-2.5 rounded-xl cursor-pointer">🧹 გასუფთავება</button>
+        </div>
+
+        <div class="grid grid-cols-5 sm:grid-cols-9 gap-2 max-w-3xl mx-auto" id="miss-letter-bank"></div>
+      `;
+
+      const slotsRow = document.getElementById('missing-slots-row');
+      item.pattern.forEach((ch, slotIdx) => {
+        if (ch !== null) {
+          const box = document.createElement('div');
+          const boxState = fbType === 'success'
+            ? 'tile-correct border-2'
+            : 'bg-white border border-slate-300 text-slate-900';
+          box.className = `w-14 h-16 sm:w-16 sm:h-20 rounded-xl text-3xl sm:text-4xl font-extrabold flex items-center justify-center ${boxState}`;
+          box.textContent = ch;
+          slotsRow.appendChild(box);
+        } else {
+          const active = prog.activeMissingSlot && prog.activeMissingSlot.itemId === item.id && prog.activeMissingSlot.slotIndex === slotIdx;
+          const val = map[slotIdx] || '';
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          let slotState = active
+            ? 'bg-amber-50 border-amber-500 text-amber-950'
+            : val
+            ? 'bg-indigo-50 border-indigo-400 text-indigo-950'
+            : 'bg-white border-dashed border-slate-400 text-slate-400';
+          if (fbType === 'success') slotState = 'tile-correct';
+          else if (fbType === 'error') slotState = 'tile-wrong';
+
+          btn.className = `tactile-btn w-14 h-16 sm:w-16 sm:h-20 rounded-xl text-3xl sm:text-4xl font-extrabold flex items-center justify-center cursor-pointer border-2 ${slotState}`;
+          btn.textContent = val || '_';
+          btn.addEventListener('click', () => {
+            prog.activeMissingSlot = { itemId: item.id, slotIndex: slotIdx };
+            renderExercise();
+          });
+          slotsRow.appendChild(btn);
+        }
+      });
+
+      const bank = document.getElementById('miss-letter-bank');
+      ALLOWED_LETTERS.forEach((letter) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'tactile-btn bg-white hover:bg-indigo-50 text-slate-900 border border-slate-200 rounded-xl py-2.5 text-2xl font-extrabold cursor-pointer';
+        b.textContent = letter;
+        b.addEventListener('click', () => fillMissing(item, letter));
+        bank.appendChild(b);
+      });
+
+      document.getElementById('miss-check-btn').addEventListener('click', () => checkMissing(item));
+      document.getElementById('miss-hint-btn').addEventListener('click', () => {
+        prog.missingFeedback = { type: 'warning', text: `💡 „${Array.from(item.answer)[0]}“ ...` };
+        renderExercise();
+      });
+      document.getElementById('miss-clear-btn').addEventListener('click', () => {
+        Object.keys(map).forEach((k) => { map[k] = ''; });
+        prog.activeMissingSlot = { itemId: item.id, slotIndex: item.pattern.findIndex((c) => c === null) };
+        prog.missingFeedback = { type: 'neutral', text: '🧹 ✨' };
+        renderExercise();
+      });
+      document.getElementById('miss-next-btn').addEventListener('click', () => {
+        prog.missingIndex = (idx + 1) % MISSING_ITEMS.length;
+        const nextItem = MISSING_ITEMS[prog.missingIndex];
+        prog.activeMissingSlot = { itemId: nextItem.id, slotIndex: nextItem.pattern.findIndex((c) => c === null) };
+        prog.missingFeedback = { type: 'neutral', text: '👇 🔤 ➡️ _' };
+        if (!appState.demoMode && getActiveStudent()) saveStorage();
+        renderExercise();
+      });
+    }
+
+    function fillMissing(item, letter) {
+      playClickSound();
+      const prog = getCurrentProgress();
+      appState.activeLetter = letter;
+      renderLetterBoard();
+      const map = prog.missingInputs[item.id];
+      const blanks = item.pattern.map((c, i) => (c === null ? i : -1)).filter((i) => i !== -1);
+      const target =
+        prog.activeMissingSlot && prog.activeMissingSlot.itemId === item.id && blanks.includes(prog.activeMissingSlot.slotIndex)
+          ? prog.activeMissingSlot.slotIndex
+          : blanks.find((i) => !map[i]) ?? blanks[0];
+      map[target] = letter;
+      const nextEmpty = blanks.find((i) => !map[i]);
+      if (nextEmpty !== undefined) prog.activeMissingSlot = { itemId: item.id, slotIndex: nextEmpty };
+      const assembled = item.pattern.map((c, i) => (c === null ? (map[i] || '_') : c)).join('');
+      prog.missingFeedback = { type: 'neutral', text: `„${assembled}“  ➡️  ✅` };
+      renderExercise();
+    }
+
+    function checkMissing(item) {
+      if (!hasActivePlayer()) { showPlayerWarning(); return; }
+      const prog = getCurrentProgress();
+      const map = prog.missingInputs[item.id];
+      if (item.pattern.some((c, i) => c === null && !map[i])) {
+        prog.missingFeedback = { type: 'warning', text: '👇 შეავსე _ !' };
+        renderExercise();
+        return;
+      }
+      const assembled = item.pattern.map((c, i) => (c === null ? map[i] : c)).join('');
+      if (assembled === item.answer) {
+        const phrase = PRAISE_PHRASES[Math.floor(Math.random() * PRAISE_PHRASES.length)];
+        prog.missingFeedback = { type: 'success', text: `${phrase} „${assembled}“ (+1 ⭐)` };
+        recordAttempt(item.id, true, 'missing');
+      } else {
+        prog.missingFeedback = { type: 'error', text: '❌ სცადე კიდევ! 💪' };
+        recordAttempt(item.id, false, 'missing');
+      }
+      if (!appState.demoMode && getActiveStudent()) saveStorage();
+      renderExercise();
+    }
+
+    // =========================================================================
+    // 6. რეჟიმი 3: სიტყვის აწყობა
+    // =========================================================================
+    function renderBuildMode(container) {
+      const prog = getCurrentProgress();
+      const idx = prog.buildIndex || 0;
+      const item = BUILD_ITEMS[idx] || BUILD_ITEMS[0];
+      const done = prog.completedIds.includes(item.id);
+      const fbType = prog.buildFeedback ? prog.buildFeedback.type : 'neutral';
+
+      container.innerHTML = `
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-5">
+          <div>
+            <span class="inline-block bg-emerald-50 text-emerald-800 text-xs font-bold px-3 py-1 rounded-full mb-1.5">
+              ${idx + 1} / ${BUILD_ITEMS.length}
+            </span>
+            <h2 class="text-xl font-extrabold text-slate-900">🔤 ააწყვე სიტყვა 🖼️</h2>
+          </div>
+          ${done ? '<span class="text-xs font-bold bg-emerald-100 text-emerald-800 px-3 py-1 rounded-full self-start">✅ ⭐ +1</span>' : ''}
+        </div>
+
+        <div class="bg-slate-50 border border-slate-200 rounded-2xl p-4 mb-4 flex flex-col sm:flex-row items-center justify-center gap-4">
+          <div class="min-w-[96px] h-24 sm:min-w-[112px] sm:h-24 px-3 rounded-2xl bg-white border border-slate-200 text-5xl sm:text-6xl flex items-center justify-center shrink-0 shadow-sm">${item.emoji}</div>
+          <div class="flex flex-col items-center sm:items-start gap-2">
+            <div class="text-xs sm:text-sm font-bold text-indigo-800 bg-indigo-50 border border-indigo-200 px-3 py-1 rounded-full">${escapeHtml(item.clue)}</div>
+            <div id="built-word-slots" class="min-h-[60px] flex flex-wrap items-center justify-center sm:justify-start gap-2"></div>
+          </div>
+        </div>
+
+        <div id="build-feedback">${renderFeedbackHtml(prog.buildFeedback, '👇 🔤 ➡️ ✅')}</div>
+
+        <div class="flex flex-wrap items-center justify-center gap-2.5 mb-4">
+          <button id="build-check-btn" type="button" class="tactile-btn bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-sm sm:text-base px-6 py-3 rounded-2xl shadow-sm cursor-pointer">✅ შემოწმება</button>
+          <button id="build-next-btn" type="button" class="tactile-btn bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm sm:text-base px-6 py-3 rounded-2xl shadow-sm cursor-pointer">➡️ შემდეგი</button>
+          <button id="build-hint-btn" type="button" class="tactile-btn bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold text-sm px-4 py-2.5 rounded-xl cursor-pointer">💡 მინიშნება</button>
+          <button id="build-clear-btn" type="button" class="tactile-btn bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm px-4 py-2.5 rounded-xl cursor-pointer">🧹 გასუფთავება</button>
+        </div>
+
+        <div class="grid grid-cols-5 sm:grid-cols-9 gap-2 max-w-3xl mx-auto" id="build-letter-bank"></div>
+      `;
+
+      const slots = document.getElementById('built-word-slots');
+      if (prog.builtLetters.length === 0) {
+        slots.innerHTML = `<span class="text-slate-400 text-sm font-bold border-2 border-dashed border-slate-300 rounded-xl px-4 py-3">_ _ _</span>`;
+      } else {
+        prog.builtLetters.forEach((ch, i) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          let cls = 'bg-indigo-50 border-indigo-400 text-indigo-950';
+          if (fbType === 'success') cls = 'tile-correct';
+          else if (fbType === 'error') cls = 'tile-wrong';
+          b.className = `tactile-btn w-12 h-14 sm:w-14 sm:h-16 rounded-xl text-2xl sm:text-3xl font-extrabold border-2 flex items-center justify-center cursor-pointer ${cls}`;
+          b.textContent = ch;
+          b.title = 'დააჭირე ასოს წასაშლელად';
+          b.addEventListener('click', () => {
+            playClickSound();
+            prog.builtLetters.splice(i, 1);
+            prog.buildFeedback = { type: 'neutral', text: '' };
+            renderExercise();
+          });
+          slots.appendChild(b);
+        });
+      }
+
+      const bank = document.getElementById('build-letter-bank');
+      ALLOWED_LETTERS.forEach((letter) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'tactile-btn bg-white hover:bg-indigo-50 text-slate-900 border border-slate-200 rounded-xl py-2.5 text-2xl font-extrabold cursor-pointer';
+        b.textContent = letter;
+        b.addEventListener('click', () => addLetterToBuild(letter));
+        bank.appendChild(b);
+      });
+
+      document.getElementById('build-check-btn').addEventListener('click', () => checkBuild(item));
+      document.getElementById('build-hint-btn').addEventListener('click', () => {
+        prog.buildFeedback = { type: 'warning', text: `💡 ${item.hint}` };
+        renderExercise();
+      });
+      document.getElementById('build-clear-btn').addEventListener('click', () => {
+        prog.builtLetters = [];
+        prog.buildFeedback = { type: 'neutral', text: '🧹 ✨' };
+        renderExercise();
+      });
+      document.getElementById('build-next-btn').addEventListener('click', () => {
+        prog.buildIndex = (idx + 1) % BUILD_ITEMS.length;
+        prog.builtLetters = [];
+        prog.buildFeedback = { type: 'neutral', text: '' };
+        if (!appState.demoMode && getActiveStudent()) saveStorage();
+        renderExercise();
+      });
+    }
+
+    function addLetterToBuild(letter) {
+      playClickSound();
+      const prog = getCurrentProgress();
+      appState.activeLetter = letter;
+      renderLetterBoard();
+      if (prog.builtLetters.length >= 12) return;
+      prog.builtLetters.push(letter);
+      prog.buildFeedback = { type: 'neutral', text: '' };
+      renderExercise();
+    }
+
+    function checkBuild(item) {
+      if (!hasActivePlayer()) { showPlayerWarning(); return; }
+      const prog = getCurrentProgress();
+      if (prog.builtLetters.length === 0) {
+        prog.buildFeedback = { type: 'warning', text: '👇 აირჩიე ასოები!' };
+        renderExercise();
+        return;
+      }
+      const assembled = prog.builtLetters.join('');
+      if (assembled === item.target) {
+        const phrase = PRAISE_PHRASES[Math.floor(Math.random() * PRAISE_PHRASES.length)];
+        prog.buildFeedback = { type: 'success', text: `${phrase} „${assembled}“ (+1 ⭐)` };
+        recordAttempt(item.id, true, 'build');
+      } else {
+        prog.buildFeedback = { type: 'error', text: '❌ სცადე კიდევ! 💪' };
+        recordAttempt(item.id, false, 'build');
+      }
+      if (!appState.demoMode && getActiveStudent()) saveStorage();
+      renderExercise();
+    }
+
+    // =========================================================================
+    // 7. რეჟიმი 4: წინადადებები
+    // =========================================================================
+    function renderSentenceMode(container) {
+      const prog = getCurrentProgress();
+      const idx = prog.sentenceIndex || 0;
+      const item = SENTENCE_ITEMS[idx] || SENTENCE_ITEMS[0];
+      const done = prog.completedIds.includes(item.id);
+      const fbType = prog.sentenceFeedback ? prog.sentenceFeedback.type : 'neutral';
+      const shuffled = getShuffledWords(item);
+
+      container.innerHTML = `
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-5">
+          <div>
+            <span class="inline-block bg-sky-50 text-sky-900 text-xs font-bold px-3 py-1 rounded-full mb-1.5">
+              ${idx + 1} / ${SENTENCE_ITEMS.length}
+            </span>
+            <h2 class="text-xl font-extrabold text-slate-900">📝 ააწყვე წინადადება 🖼️</h2>
+          </div>
+          ${done ? '<span class="text-xs font-bold bg-emerald-100 text-emerald-800 px-3 py-1 rounded-full self-start">✅ ⭐ +1</span>' : ''}
+        </div>
+
+        <div class="bg-slate-50 border border-slate-200 rounded-2xl p-4 mb-4 flex flex-col sm:flex-row items-center justify-center gap-4">
+          <div class="min-w-[96px] h-24 sm:min-w-[120px] sm:h-24 px-3 rounded-2xl bg-white border border-slate-200 text-5xl sm:text-6xl flex items-center justify-center shrink-0 shadow-sm">${item.emoji}</div>
+          <div id="sentence-picked-row" class="min-h-[60px] flex flex-wrap items-center justify-center sm:justify-start gap-2"></div>
+        </div>
+
+        <div id="sent-feedback">${renderFeedbackHtml(prog.sentenceFeedback, '👇 🧩 ➡️ ✅')}</div>
+
+        <div class="flex flex-wrap items-center justify-center gap-2.5 mb-4">
+          <button id="sent-check-btn" type="button" class="tactile-btn bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-sm sm:text-base px-6 py-3 rounded-2xl shadow-sm cursor-pointer">✅ შემოწმება</button>
+          <button id="sent-next-btn" type="button" class="tactile-btn bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm sm:text-base px-6 py-3 rounded-2xl shadow-sm cursor-pointer">➡️ შემდეგი</button>
+          <button id="sent-hint-btn" type="button" class="tactile-btn bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold text-sm px-4 py-2.5 rounded-xl cursor-pointer">💡 მინიშნება</button>
+          <button id="sent-clear-btn" type="button" class="tactile-btn bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm px-4 py-2.5 rounded-xl cursor-pointer">🧹 გასუფთავება</button>
+        </div>
+
+        <div id="sentence-bank" class="flex flex-wrap items-center justify-center gap-2.5"></div>
+      `;
+
+      const pickedRow = document.getElementById('sentence-picked-row');
+      if (prog.sentencePicked.length === 0) {
+        pickedRow.innerHTML = `<span class="text-slate-400 text-sm font-bold border-2 border-dashed border-slate-300 rounded-xl px-4 py-3">_ _ _</span>`;
+      } else {
+        prog.sentencePicked.forEach((p, pos) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          let cls = 'bg-sky-50 border-sky-400 text-sky-950';
+          if (fbType === 'success') cls = 'tile-correct';
+          else if (fbType === 'error') cls = 'tile-wrong';
+          btn.className = `tactile-btn rounded-xl px-4 py-2.5 text-lg sm:text-xl font-extrabold border-2 cursor-pointer ${cls}`;
+          btn.textContent = p.word;
+          btn.addEventListener('click', () => {
+            playClickSound();
+            prog.sentencePicked.splice(pos, 1);
+            prog.sentenceFeedback = { type: 'neutral', text: '' };
+            renderExercise();
+          });
+          pickedRow.appendChild(btn);
+        });
+      }
+
+      const bank = document.getElementById('sentence-bank');
+      shuffled.forEach((entry) => {
+        const used = prog.sentencePicked.some((p) => p.idx === entry.idx);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.disabled = used;
+        btn.className = used
+          ? 'rounded-xl px-4 py-2.5 text-lg sm:text-xl font-extrabold border border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+          : 'tactile-btn rounded-xl px-4 py-2.5 text-lg sm:text-xl font-extrabold border border-slate-300 bg-white hover:bg-sky-50 text-slate-900 cursor-pointer shadow-sm';
+        btn.textContent = entry.word;
+        btn.addEventListener('click', () => {
+          playClickSound();
+          prog.sentencePicked.push(entry);
+          prog.sentenceFeedback = { type: 'neutral', text: '' };
+          renderExercise();
+        });
+        bank.appendChild(btn);
+      });
+
+      document.getElementById('sent-check-btn').addEventListener('click', () => checkSentence(item));
+      document.getElementById('sent-hint-btn').addEventListener('click', () => {
+        prog.sentenceFeedback = { type: 'warning', text: `💡 „${item.target[0]}“ ...` };
+        renderExercise();
+      });
+      document.getElementById('sent-clear-btn').addEventListener('click', () => {
+        prog.sentencePicked = [];
+        prog.sentenceFeedback = { type: 'neutral', text: '🧹 ✨' };
+        renderExercise();
+      });
+      document.getElementById('sent-next-btn').addEventListener('click', () => {
+        prog.sentenceIndex = (idx + 1) % SENTENCE_ITEMS.length;
+        prog.sentencePicked = [];
+        prog.sentenceFeedback = { type: 'neutral', text: '' };
+        if (!appState.demoMode && getActiveStudent()) saveStorage();
+        renderExercise();
+      });
+    }
+
+    function checkSentence(item) {
+      if (!hasActivePlayer()) { showPlayerWarning(); return; }
+      const prog = getCurrentProgress();
+      if (prog.sentencePicked.length < item.target.length) {
+        prog.sentenceFeedback = { type: 'warning', text: '👇 აირჩიე ყველა სიტყვა!' };
+        renderExercise();
+        return;
+      }
+      const userSent = prog.sentencePicked.map((p) => p.word).join(' ');
+      const targetSent = item.target.join(' ');
+      if (userSent === targetSent) {
+        const phrase = PRAISE_PHRASES[Math.floor(Math.random() * PRAISE_PHRASES.length)];
+        prog.sentenceFeedback = { type: 'success', text: `${phrase} (+1 ⭐)` };
+        recordAttempt(item.id, true, 'sentence');
+      } else {
+        prog.sentenceFeedback = { type: 'error', text: '❌ სცადე კიდევ! 💪' };
+        recordAttempt(item.id, false, 'sentence');
+      }
+      if (!appState.demoMode && getActiveStudent()) saveStorage();
+      renderExercise();
+    }
+
+    function renderExercise() {
+      const container = document.getElementById('exercise-container');
+      if (!container) return;
+      if (appState.activeMode === 'odd') renderOddMode(container);
+      else if (appState.activeMode === 'missing') renderMissingMode(container);
+      else if (appState.activeMode === 'build') renderBuildMode(container);
+      else renderSentenceMode(container);
+    }
+
+    // =========================================================================
+    // 8. მოდალური ფანჯრები: პროფილი, რედაქტირება, დადასტურება, რეიტინგი
+    // =========================================================================
+    function downloadFile(filename, content, mimeType) {
+      const blob = new Blob([content], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
+    function openProfileModal(studentId) {
+      const student = appState.students.find((s) => s.id === studentId);
+      if (!student) return;
+      const p = student.progress;
+      const pctDone = Math.round((p.completedIds.length / TOTAL_TASKS) * 100);
+      const successPct = calcSuccessPercent(p);
+      const summaryText = `მოსწავლე: ${student.firstName} ${student.lastName}\nქულა: ${p.stars}\nშესრულებული: ${p.completedIds.length} / ${TOTAL_TASKS} (${pctDone}%)\nსწორი მცდელობა: ${p.correctAttempts}\nარასწორი მცდელობა: ${p.wrongAttempts}\nწარმატების პროცენტი: ${successPct}%`;
+      const recipient = encodeURIComponent((appState.teacherEmail || '').trim());
+      const mailtoHref = `mailto:${recipient}?subject=${encodeURIComponent(`შედეგები - ${student.firstName} ${student.lastName}`)}&body=${encodeURIComponent(summaryText)}`;
+      document.getElementById('profile-modal-name').textContent = `${student.firstName} ${student.lastName}`;
+      document.getElementById('profile-modal-body').innerHTML = `
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div class="bg-amber-50 border border-amber-200 rounded-2xl p-3 text-center">
+            <div class="text-xs font-bold text-amber-800">ქულა</div>
+            <div class="text-2xl font-extrabold text-amber-950 mt-0.5">⭐ ${p.stars}</div>
+          </div>
+          <div class="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 text-center">
+            <div class="text-xs font-bold text-emerald-800">სწორი</div>
+            <div class="text-2xl font-extrabold text-emerald-950 mt-0.5">${p.correctAttempts}</div>
+          </div>
+          <div class="bg-rose-50 border border-rose-200 rounded-2xl p-3 text-center">
+            <div class="text-xs font-bold text-rose-800">არასწორი</div>
+            <div class="text-2xl font-extrabold text-rose-950 mt-0.5">${p.wrongAttempts}</div>
+          </div>
+          <div class="bg-indigo-50 border border-indigo-200 rounded-2xl p-3 text-center">
+            <div class="text-xs font-bold text-indigo-800">წარმატება</div>
+            <div class="text-2xl font-extrabold text-indigo-950 mt-0.5">${successPct}%</div>
+          </div>
+        </div>
+
+        <div>
+          <div class="flex items-center justify-between text-xs font-extrabold text-slate-700 mb-1.5">
+            <span>თამაშის პროგრესი</span>
+            <span>${p.completedIds.length} / ${TOTAL_TASKS} (${pctDone}%)</span>
+          </div>
+          <div class="w-full h-3 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
+            <div class="h-full bg-indigo-600 rounded-full" style="width: ${pctDone}%;"></div>
+          </div>
+        </div>
+
+        <div class="space-y-2">
+          <div class="bg-slate-50 border border-slate-200 rounded-xl p-3 flex justify-between text-sm font-bold">
+            <span>ზედმეტი ასო</span><span class="text-indigo-700">${countModeDone(p, 'odd-')} / ${ODD_ITEMS.length}</span>
+          </div>
+          <div class="bg-slate-50 border border-slate-200 rounded-xl p-3 flex justify-between text-sm font-bold">
+            <span>ჩასვი ასო</span><span class="text-amber-700">${countModeDone(p, 'miss-')} / ${MISSING_ITEMS.length}</span>
+          </div>
+          <div class="bg-slate-50 border border-slate-200 rounded-xl p-3 flex justify-between text-sm font-bold">
+            <span>სიტყვის აწყობა</span><span class="text-emerald-700">${countModeDone(p, 'build-')} / ${BUILD_ITEMS.length}</span>
+          </div>
+          <div class="bg-slate-50 border border-slate-200 rounded-xl p-3 flex justify-between text-sm font-bold">
+            <span>წინადადებები</span><span class="text-sky-700">${countModeDone(p, 'sent-')} / ${SENTENCE_ITEMS.length}</span>
+          </div>
+        </div>
+
+        <div class="bg-sky-50 border border-sky-200 rounded-2xl p-4 space-y-2.5">
+          <div class="text-xs font-extrabold uppercase tracking-wider text-sky-900">შეჯამების გაზიარება მასწავლებლისთვის</div>
+          <div class="flex flex-wrap gap-2">
+            <button id="copy-summary-btn" type="button" class="tactile-btn bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-3.5 py-2 rounded-xl cursor-pointer">📋 კოპირება</button>
+            <button id="dl-json-btn" type="button" class="tactile-btn bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 text-xs font-bold px-3.5 py-2 rounded-xl cursor-pointer">JSON ჩამოტვირთვა</button>
+            <button id="dl-csv-btn" type="button" class="tactile-btn bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 text-xs font-bold px-3.5 py-2 rounded-xl cursor-pointer">CSV ჩამოტვირთვა</button>
+            <a href="${mailtoHref}" class="tactile-btn bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold px-3.5 py-2 rounded-xl inline-flex items-center">✉️ ელფოსტით გაგზავნა</a>
+          </div>
+          <div id="copy-toast" class="hidden text-xs font-bold text-emerald-700">✓ შეჯამება დაკოპირდა!</div>
+        </div>
+      `;
+
+      document.getElementById('copy-summary-btn').addEventListener('click', () => {
+        const ta = document.createElement('textarea');
+        ta.value = summaryText;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        document.getElementById('copy-toast').classList.remove('hidden');
+      });
+
+      document.getElementById('dl-json-btn').addEventListener('click', () => {
+        downloadFile(`${student.firstName}_${student.lastName}_result.json`, JSON.stringify({
+          firstName: student.firstName,
+          lastName: student.lastName,
+          stars: p.stars,
+          completed: p.completedIds.length,
+          total: TOTAL_TASKS,
+          correctAttempts: p.correctAttempts,
+          wrongAttempts: p.wrongAttempts,
+          successPercent: successPct
+        }, null, 2), 'application/json');
+      });
+
+      document.getElementById('dl-csv-btn').addEventListener('click', () => {
+        const csv = `სახელი,გვარი,ქულა,შესრულებული,სწორი,არასწორი,წარმატება%\n"${student.firstName}","${student.lastName}",${p.stars},${p.completedIds.length},${p.correctAttempts},${p.wrongAttempts},${successPct}`;
+        downloadFile(`${student.firstName}_${student.lastName}_result.csv`, csv, 'text/csv;charset=utf-8;');
+      });
+
+      document.getElementById('profile-modal').classList.remove('hidden');
+    }
+
+    function openEditModal(studentId) {
+      const stu = appState.students.find((s) => s.id === studentId);
+      if (!stu) return;
+      document.getElementById('edit-student-id').value = stu.id;
+      document.getElementById('edit-first-name').value = stu.firstName;
+      document.getElementById('edit-last-name').value = stu.lastName;
+      document.getElementById('edit-student-error').classList.add('hidden');
+      document.getElementById('edit-student-modal').classList.remove('hidden');
+    }
+
+    function openConfirmModal(title, text, callback) {
+      document.getElementById('confirm-modal-title').textContent = title;
+      document.getElementById('confirm-modal-text').textContent = text;
+      confirmCallback = callback;
+      document.getElementById('confirm-modal').classList.remove('hidden');
+    }
+
+    function triggerConfetti() {
+      const layer = document.getElementById('confetti-layer');
+      layer.innerHTML = '';
+      const colors = ['#f59e0b', '#10b981', '#6366f1', '#ec4899', '#0ea5e9', '#ef4444'];
+      for (let i = 0; i < 45; i++) {
+        const piece = document.createElement('div');
+        piece.className = 'confetti-piece';
+        piece.style.left = `${Math.random() * 100}%`;
+        piece.style.backgroundColor = colors[i % colors.length];
+        piece.style.animationDuration = `${2.2 + Math.random() * 2.2}s`;
+        piece.style.animationDelay = `${Math.random() * 1.4}s`;
+        layer.appendChild(piece);
+      }
+    }
+
+    function openLeaderboardModal() {
+      const body = document.getElementById('leaderboard-modal-body');
+      const confetti = document.getElementById('confetti-layer');
+
+      if (appState.students.length === 0) {
+        confetti.innerHTML = '';
+        body.innerHTML = `<div class="bg-slate-50 border border-dashed border-slate-300 rounded-2xl p-8 text-center text-slate-600 font-bold">მოსწავლეების სია ცარიელია.</div>`;
+        document.getElementById('leaderboard-modal').classList.remove('hidden');
+        return;
+      }
+
+      const ranked = [...appState.students].sort((a, b) => {
+        if (b.progress.stars !== a.progress.stars) return b.progress.stars - a.progress.stars;
+        return calcSuccessPercent(b.progress) - calcSuccessPercent(a.progress);
+      });
+
+      let currentRank = 1;
+      const rows = ranked.map((stu, idx) => {
+        if (idx > 0 && stu.progress.stars < ranked[idx - 1].progress.stars) {
+          currentRank = idx + 1;
+        }
+        return { rank: currentRank, stu, successPct: calcSuccessPercent(stu.progress) };
+      });
+
+      const topScore = ranked[0].progress.stars;
+      const winners = topScore > 0 ? rows.filter((r) => r.stu.progress.stars === topScore) : [];
+      if (winners.length > 0) triggerConfetti();
+      else confetti.innerHTML = '';
+
+      const banner = winners.length > 0
+        ? `<div class="bg-amber-50 border-2 border-amber-300 rounded-2xl p-4 text-center">
+            <div class="text-3xl mb-1">🎉👑🎉</div>
+            <div class="text-xs font-extrabold uppercase text-amber-800">${winners.length > 1 ? 'გამარჯვებულები' : 'გამარჯვებული'}</div>
+            <div class="text-xl sm:text-2xl font-extrabold text-slate-900 mt-0.5">${winners.map((w) => escapeHtml(w.stu.firstName + ' ' + w.stu.lastName)).join(', ')}</div>
+            <div class="text-sm font-bold text-amber-900 mt-1">ქულა: ⭐ ${topScore}</div>
+           </div>`
+        : `<div class="bg-slate-50 border border-slate-200 rounded-2xl p-4 text-center text-sm font-semibold text-slate-600">ქულები ჯერ არ დაგროვებულა.</div>`;
+
+      body.innerHTML = `
+        ${banner}
+        <div class="overflow-x-auto rounded-2xl border border-slate-200">
+          <table class="w-full text-sm text-left">
+            <thead class="bg-slate-100 text-slate-700 text-xs uppercase font-extrabold">
+              <tr>
+                <th class="px-3 py-3 text-center">ადგილი</th>
+                <th class="px-3 py-3">მოსწავლე</th>
+                <th class="px-3 py-3 text-center">ქულა</th>
+                <th class="px-3 py-3 text-center">შესრულებული</th>
+                <th class="px-3 py-3 text-center">წარმატება %</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows.map((r) => `
+                <tr class="border-b border-slate-200 ${topScore > 0 && r.stu.progress.stars === topScore ? 'bg-amber-50 font-extrabold' : 'bg-white'}">
+                  <td class="px-3 py-3 text-center">${topScore > 0 && r.stu.progress.stars === topScore ? '🏆 ' : ''}${r.rank}-ე</td>
+                  <td class="px-3 py-3 text-slate-900">${escapeHtml(r.stu.firstName)} ${escapeHtml(r.stu.lastName)}</td>
+                  <td class="px-3 py-3 text-center text-amber-900 font-extrabold">⭐ ${r.stu.progress.stars}</td>
+                  <td class="px-3 py-3 text-center text-emerald-800 font-bold">${r.stu.progress.completedIds.length} / ${TOTAL_TASKS}</td>
+                  <td class="px-3 py-3 text-center text-indigo-800 font-bold">${r.successPct}%</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+
+      document.getElementById('leaderboard-modal').classList.remove('hidden');
+    }
+
+    function requestNewGame() {
+      openConfirmModal(
+        'ახალი თამაშის დაწყება',
+        'მოსწავლეების სია შენარჩუნდება, ხოლო ყველას ქულები, მცდელობები და პროგრესი განულდება. გსურთ გაგრძელება?',
+        () => {
+          appState.students.forEach((s) => { s.progress = createEmptyProgress(); });
+          appState.demoProgress = createEmptyProgress();
+          saveStorage();
+          document.getElementById('leaderboard-modal').classList.add('hidden');
+          renderStudentsList();
+          updateTopUI();
+          setMode('odd');
+        }
+      );
+    }
+
+    // =========================================================================
+    // 9. კლავიატურა და მოვლენების მიბმა
+    // =========================================================================
+    window.addEventListener('keydown', (event) => {
+      const tag = (event.target && event.target.tagName ? event.target.tagName : '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea') return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+
+      const key = event.key;
+      if (ALLOWED_LETTERS.includes(key)) {
+        event.preventDefault();
+        if (appState.activeMode === 'build') addLetterToBuild(key);
+        else if (appState.activeMode === 'missing') fillMissing(MISSING_ITEMS[getCurrentProgress().missingIndex || 0], key);
+      } else if (key === 'Backspace') {
+        const prog = getCurrentProgress();
+        if (appState.activeMode === 'build') { prog.builtLetters.pop(); renderExercise(); }
+        else if (appState.activeMode === 'sentence') { prog.sentencePicked.pop(); renderExercise(); }
+      } else if (key === 'Enter') {
+        const prog = getCurrentProgress();
+        if (appState.activeMode === 'odd') checkOdd(ODD_ITEMS[prog.oddIndex || 0]);
+        else if (appState.activeMode === 'missing') checkMissing(MISSING_ITEMS[prog.missingIndex || 0]);
+        else if (appState.activeMode === 'build') checkBuild(BUILD_ITEMS[prog.buildIndex || 0]);
+        else checkSentence(SENTENCE_ITEMS[prog.sentenceIndex || 0]);
+      }
+    });
+
+    document.getElementById('add-student-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const firstInput = document.getElementById('student-first-name');
+      const lastInput = document.getElementById('student-last-name');
+      const err = document.getElementById('add-student-error');
+      const firstName = firstInput.value.trim();
+      const lastName = lastInput.value.trim();
+      if (!firstName || !lastName) {
+        err.textContent = 'გთხოვთ, შეიყვანოთ სახელიც და გვარიც.';
+        err.classList.remove('hidden');
+        return;
+      }
+      err.classList.add('hidden');
+      const newStu = {
+        id: `stu-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        firstName,
+        lastName,
+        progress: createEmptyProgress()
+      };
+      appState.students.push(newStu);
+      appState.demoMode = false;
+      appState.activeStudentId = newStu.id;
+      firstInput.value = '';
+      lastInput.value = '';
+      hidePlayerWarning();
+      saveStorage();
+      renderStudentsList();
+      updateTopUI();
+      updateModeTabs();
+      renderExercise();
+    });
+
+    document.getElementById('demo-mode-btn').addEventListener('click', () => {
+      appState.demoMode = !appState.demoMode;
+      hidePlayerWarning();
+      renderStudentsList();
+      updateTopUI();
+      updateModeTabs();
+      renderExercise();
+    });
+
+    document.getElementById('edit-student-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const id = document.getElementById('edit-student-id').value;
+      const firstName = document.getElementById('edit-first-name').value.trim();
+      const lastName = document.getElementById('edit-last-name').value.trim();
+      const err = document.getElementById('edit-student-error');
+      if (!firstName || !lastName) {
+        err.textContent = 'სახელი და გვარი სავალდებულოა.';
+        err.classList.remove('hidden');
+        return;
+      }
+      const stu = appState.students.find((s) => s.id === id);
+      if (stu) {
+        stu.firstName = firstName;
+        stu.lastName = lastName;
+        saveStorage();
+        renderStudentsList();
+        updateTopUI();
+      }
+      document.getElementById('edit-student-modal').classList.add('hidden');
+    });
+
+    document.getElementById('sound-toggle-btn').addEventListener('click', () => {
+      appState.soundEnabled = !appState.soundEnabled;
+      updateSoundButton();
+      if (appState.soundEnabled) playClickSound();
+    });
+
+    document.getElementById('my-profile-btn').addEventListener('click', () => {
+      const stu = getActiveStudent();
+      if (!stu) { showPlayerWarning(); return; }
+      openProfileModal(stu.id);
+    });
+
+    // გაზიარების მოდალური ფანჯარა
+    document.getElementById('share-game-btn').addEventListener('click', () => {
+      document.getElementById('teacher-email-input').value = appState.teacherEmail || '';
+      document.getElementById('teacher-email-saved-msg').classList.add('hidden');
+      document.getElementById('copy-share-post-toast').classList.add('hidden');
+      document.getElementById('share-modal').classList.remove('hidden');
+    });
+
+    document.getElementById('close-share-modal').addEventListener('click', () => {
+      document.getElementById('share-modal').classList.add('hidden');
+    });
+
+    document.getElementById('save-teacher-email-btn').addEventListener('click', () => {
+      appState.teacherEmail = document.getElementById('teacher-email-input').value.trim();
+      saveStorage();
+      document.getElementById('teacher-email-saved-msg').classList.remove('hidden');
+      playClickSound();
+    });
+
+    document.getElementById('download-game-html-btn').addEventListener('click', () => {
+      const htmlContent = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+      downloadFile('georgian-letters-exercise.html', htmlContent, 'text/html;charset=utf-8;');
+      playSuccessSound();
+    });
+
+    document.getElementById('copy-share-post-btn').addEventListener('click', () => {
+      const text = document.getElementById('share-post-text').value;
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      document.getElementById('copy-share-post-toast').classList.remove('hidden');
+      playClickSound();
+    });
+
+    document.getElementById('close-warning-toast').addEventListener('click', hidePlayerWarning);
+    document.getElementById('close-profile-modal').addEventListener('click', () => document.getElementById('profile-modal').classList.add('hidden'));
+    document.getElementById('close-edit-modal').addEventListener('click', () => document.getElementById('edit-student-modal').classList.add('hidden'));
+    document.getElementById('cancel-edit-btn').addEventListener('click', () => document.getElementById('edit-student-modal').classList.add('hidden'));
+    document.getElementById('confirm-cancel-btn').addEventListener('click', () => {
+      confirmCallback = null;
+      document.getElementById('confirm-modal').classList.add('hidden');
+    });
+    document.getElementById('confirm-ok-btn').addEventListener('click', () => {
+      if (typeof confirmCallback === 'function') confirmCallback();
+      confirmCallback = null;
+      document.getElementById('confirm-modal').classList.add('hidden');
+    });
+
+    document.getElementById('finish-game-btn').addEventListener('click', openLeaderboardModal);
+    document.getElementById('close-leaderboard-modal').addEventListener('click', () => document.getElementById('leaderboard-modal').classList.add('hidden'));
+    document.getElementById('lb-continue-btn').addEventListener('click', () => document.getElementById('leaderboard-modal').classList.add('hidden'));
+    document.getElementById('lb-new-game-btn').addEventListener('click', requestNewGame);
+    document.getElementById('new-game-btn').addEventListener('click', requestNewGame);
+
+    document.getElementById('tab-odd').addEventListener('click', () => setMode('odd'));
+    document.getElementById('tab-missing').addEventListener('click', () => setMode('missing'));
+    document.getElementById('tab-build').addEventListener('click', () => setMode('build'));
+    document.getElementById('tab-sentence').addEventListener('click', () => setMode('sentence'));
+
+    window.onload = function () {
+      loadStorage();
+      updateSoundButton();
+      renderStudentsList();
+      renderLetterBoard();
+      updateTopUI();
+      setMode('odd');
+    };
+  </script>
+
+</body></html>
